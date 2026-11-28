@@ -173,6 +173,7 @@ export function preloadUIImages() {
     return Promise.all([
         loadImage('./graf/turnphaseallied.gif'),
         loadImage('./graf/turnphaseaxis.gif'),
+        loadImage('./graf/asl_soldiers_white_centered_192x192(1).png'),   // значок нижних планок Rally
     ]);
 }
 

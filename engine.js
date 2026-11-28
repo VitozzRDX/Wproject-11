@@ -216,6 +216,63 @@ const handlers = {
             _finishSubRallyPhaseDMChoice();
             return;
         }
+        // Rally, Recovery: ESC — игрок закончил Recovery своей стороны (то же, что кнопка End).
+        if (State.rallySubPhase === 'recovery' && Object.values(State.units).some(w => w.category === 'carried' && w.recoveryHighlight)) {
+            gameLog(`ESC — ${State.rallySide} Recovery ended`);
+            if (State.rallySide === 'attacker') handlers.EndAttackerRecovery();
+            else                                 handlers.EndDefenderRecovery();
+            return;
+        }
+        // Rally, Repair: ESC — игрок закончил Repair своей стороны (то же, что кнопка End).
+        if (State.rallySubPhase === 'repair' && Object.values(State.units).some(w => w.category === 'carried' && w.recoveryHighlight)) {
+            gameLog(`ESC — ${State.rallySide} Repair ended`);
+            if (State.rallySide === 'attacker') handlers.EndAttackerRepair();
+            else                                 handlers.EndDefenderRepair();
+            return;
+        }
+        // Rally, Transfer: ESC — игрок закончил Transfer своей стороны (то же, что нажать её кнопку End).
+        if (State.rallySubPhase === 'transfer') {
+            // Какая кнопка End сейчас относится к ходящей стороне.
+            let endButtonName;
+            if (State.rallySide === 'attacker') endButtonName = 'EndAttackerTransfer';
+            else                                 endButtonName = 'EndDefenderTransfer';
+
+            // Кнопка есть в интерфейсе — значит Transfer этой стороны уже начался и ещё не закончен.
+            // Если кнопки нет, значит идёт пауза перед началом подфазы, и ESC ничего не делает.
+            const endButtonIsActive = UIState.buttons[endButtonName] !== undefined;
+
+            if (endButtonIsActive) {
+                gameLog(`ESC — ${State.rallySide} Transfer ended`);
+                if (State.rallySide === 'attacker') handlers.EndAttackerTransfer();
+                else                                 handlers.EndDefenderTransfer();
+                return;
+            }
+        }
+        // Rally, Self-Rally: ESC — игрок закончил Self-Rally своей стороны (то же, что кнопка End).
+        if (State.rallySubPhase === 'selfRally' && Object.values(State.units).some(u => u.category === 'infantry' && u.selfRallyHighlight)) {
+            gameLog(`ESC — ${State.rallySide} Self-Rally ended`);
+            if (State.rallySide === 'attacker') handlers.EndAttackerSelfRally();
+            else                                 handlers.EndDefenderSelfRally();
+            return;
+        }
+        // Rally, Unit-Rally: ESC — игрок закончил Unit-Rally своей стороны (то же, что нажать её кнопку End).
+        if (State.rallySubPhase === 'unitRally') {
+            // Какая кнопка End сейчас относится к ходящей стороне.
+            let endButtonName;
+            if (State.rallySide === 'attacker') endButtonName = 'EndAttackerUnitRally';
+            else                                 endButtonName = 'EndDefenderUnitRally';
+
+            // Кнопка есть в интерфейсе — значит Unit-Rally этой стороны уже начался и ещё не закончен.
+            // Если кнопки нет, значит идёт пауза перед началом подфазы, и ESC ничего не делает.
+            const endButtonIsActive = UIState.buttons[endButtonName] !== undefined;
+
+            if (endButtonIsActive) {
+                gameLog(`ESC — ${State.rallySide} Unit-Rally ended`);
+                if (State.rallySide === 'attacker') handlers.EndAttackerUnitRally();
+                else                                 handlers.EndDefenderUnitRally();
+                return;
+            }
+        }
         // CCPh: Esc сбрасывает текущую не-подтверждённую VS-строку (пулы активной declaring стороны)
         // + снимает ccSelected со всех текущих выбранных. Confirm-нутые VS-строки не трогаем.
         if (PhaseManager.getPhase() === 'closeCombat' && State.ccSelectedIds.length > 0) {
@@ -306,6 +363,7 @@ const handlers = {
             State.setUnit(State.routingUnit, 'inRouting', false);
         }
         State.routingUnit = uid;
+        _refreshRoutChoose();   // юнит выполняет раут — планка и линии убираются
         State.setUnit(uid, 'inRouting', true);
         const u = State.units[uid];
 
@@ -317,6 +375,9 @@ const handlers = {
 
         // Первый выбор — считаем всё с нуля.
         State.setUnit(uid, 'mf', 6);
+
+        // Раут: юнит бросает каждое оружие тяжелее своей грузоподъёмности, остальное уносит с собой.
+        _dropOverweightWeaponsForRout(u);
 
         // 1. KEU-список (merge со стартовым — при первом клике не должен прирасти).
         const keuIDs = _updateKEUList(u, u.keuIDsList);
@@ -391,13 +452,27 @@ const handlers = {
     EscortWithLeader: (ctx) => {
         const leaderId = ctx.unitId;
         const routerId = State.routingUnit;
+        const leader = State.units[leaderId];
+        const router = State.units[routerId];
+        // Сопровождать может только Good Order лидер.
+        if (leader.broken) {
+            gameLog(`Escort: ${leaderId} is broken — cannot escort ${routerId}`);
+            return;
+        }
+        // Лидер должен быть той же стороны, что и раутящийся юнит (в Melee в гексе могут быть враги).
+        if (leader.side !== router.side) {
+            gameLog(`Escort: ${leaderId} is an enemy leader — cannot escort ${routerId}`);
+            return;
+        }
         const current = State.units[leaderId].escortingRouter;
         if (current === routerId) {
             State.setUnit(leaderId, 'escortingRouter', null);
             console.log(`[RtPh] leader ${leaderId} escort cancelled`);
+            gameLog(`Escort: ${leaderId} escort cancelled`);
         } else {
             State.setUnit(leaderId, 'escortingRouter', routerId);
             console.log(`[RtPh] leader ${leaderId} escorts ${routerId}`);
+            gameLog(`Escort: ${leaderId} escorts ${routerId}`);
         }
     },
 
@@ -467,12 +542,17 @@ const handlers = {
             UIState.addButton('RollAmbush', { x: 10, y: 66, label: 'RollAmbush', text: 'Roll Ambush' });
         }
         console.log(`[CCPh] selected hex (${hex.col},${hex.row}), units=${units.length}`);
+        // Лог: гекс выбран, перечислены все пехотинцы в нём
+        gameLog(`CC: hex ${hexLabel(hex.col, hex.row)} selected — ${units.map(u => `${u.id} (${u.side})`).join(', ')}`);
     },
 
     RollAmbush: () => {
         State.ambushPending = false;
         State.ambushSide = Rules.rollAmbush(State.currentCCHex, State.units);
         console.log(`[Ambush] result: ${State.ambushSide ?? 'none'}`);
+        // Лог: результат броска Ambush
+        if (State.ambushSide) gameLog(`CC: Ambush! ${State.ambushSide} declares first`);
+        else                  gameLog('CC: Ambush failed');
 
         UIState.removeButton('RollAmbush');
         if (!State.ambushSide) {
@@ -526,6 +606,8 @@ const handlers = {
             State.setUnit(uid, 'ccSelected', false);
         }
         UIState.setCCPanelSelect([]);
+        // Лог: заявлена CC-атака
+        gameLog(`CC: ${State.ccDefenderDeclaring ? 'defender' : 'attacker'} declares [${confirmed.attackers}] → [${confirmed.targets}]`);
         console.log('[CCPh] atk:', State.ccAttackerList.map(a => `[${a.attackers}]→[${a.targets}]`).join(' | '),
                     '| def:', State.ccDefenderList.map(a => `[${a.attackers}]→[${a.targets}]`).join(' | '));
         _refreshCCConfirmButton();
@@ -555,6 +637,8 @@ const handlers = {
             State.setUnit(uid, 'ccSelected', false);
         }
         UIState.setCCPanelSelect([]);
+        // Лог: заявлена CC-атака
+        gameLog(`CC: defender declares [${confirmed.attackers}] → [${confirmed.targets}]`);
         console.log('[CCPh] def confirm:',
             State.ccDefenderList.map(a => `[${a.attackers}]→[${a.targets}]`).join(' | '));
         _refreshCCConfirmButton();
@@ -570,6 +654,7 @@ const handlers = {
     EndAttackerRecovery: () => {
         // Attacker закончил → defender. Если defender'у нечего рекаверить — auto-skip через _enterRecoveryForCurrentSide.
         State.rallySide = 'defender';
+        _hideRecoveryChoose();   // планка «choose Weapon to recover» и линии — до входа стороны defender
         _clearRecoveryState();
         UIState.fadeButton('EndAttackerRecovery');
         _enterRecoveryForCurrentSide();
@@ -577,6 +662,7 @@ const handlers = {
 
     EndDefenderRecovery: () => {
         // Обе стороны прошли Recovery → переход в Repair-подфазу, снова с attacker'а.
+        _hideRecoveryChoose();   // планка «choose Weapon to recover» и линии
         _clearAllRecoveryHighlights();
         _clearRecoveryState();
         State.rallySubPhase = 'repair';
@@ -594,6 +680,7 @@ const handlers = {
     EndAttackerRepair: () => {
         // Attacker закончил → defender. Если нечего ремонтировать — auto-skip через _enterRepairForCurrentSide.
         State.rallySide = 'defender';
+        _hideRepairChoose();   // планка «choose Weapon to repair» и линии — до входа стороны defender
         _clearRepairState();
         _clearAllRecoveryHighlights();   // снять подсветку старых eligible-weapons attacker'а
         UIState.fadeButton('EndAttackerRepair');
@@ -602,6 +689,7 @@ const handlers = {
 
     EndDefenderRepair: () => {
         // Обе стороны прошли Repair → переход в Transfer-подфазу.
+        _hideRepairChoose();   // планка «choose Weapon to repair» и линии
         _clearAllRecoveryHighlights();
         _clearRepairState();
         State.rallySubPhase = 'transfer';
@@ -658,6 +746,7 @@ const handlers = {
         }
         _clearRepairState();
         _refreshRepairHighlights();
+        UIState.setRallyBottomPlankLines(_rallyRecoveryLinePoints());   // линии к оружию, которое осталось
         _autoEndRepairIfNoneLeft();
     },
 
@@ -705,12 +794,14 @@ const handlers = {
         if (!recovered) gameLog(`    nobody recovered weapon #${weapon.id} in hex ${State.recoveryHex.col}-${State.recoveryHex.row}`);
         _clearRecoveryState();
         _refreshRecoveryHighlights();
+        UIState.setRallyBottomPlankLines(_rallyRecoveryLinePoints());   // линии к оружию, которое осталось
         _autoEndRecoveryIfNoneLeft();
     },
 
     EndAttackerTransfer: () => {
         // Attacker закончил Transfer → defender.
         State.rallySide = 'defender';
+        _hideTransferChoose();   // планка «choose Weapon to transfer» и линии — до входа стороны defender
         State.transferHex = null;
         _clearTransferSelection();
         UIState.hideTransferPanel();
@@ -718,10 +809,12 @@ const handlers = {
         UIState.addButton('EndDefenderTransfer', { x: 160, y: 200, label: 'EndDefenderTransfer' });
         console.log('[RPh] defender transfer starts');
         gameLog('Rally: defender Transfer');
+        _showTransferChoose();
     },
 
     EndDefenderTransfer: () => {
         // Обе стороны прошли Transfer → переход в Self-Rally подфазу.
+        _hideTransferChoose();   // планка «choose Weapon to transfer» и линии
         State.transferHex = null;
         _clearTransferSelection();
         UIState.hideTransferPanel();
@@ -736,6 +829,7 @@ const handlers = {
     EndAttackerSelfRally: () => {
         // Attacker закончил → defender. Если defender'у некого раллить — auto-skip.
         State.rallySide = 'defender';
+        _hideSelfRallyChoose();   // планка «choose Unit to Self-Rally» и линии — до входа стороны defender
         _clearSelfRallyState();
         _clearAllSelfRallyHighlights();
         UIState.fadeButton('EndAttackerSelfRally');
@@ -744,6 +838,7 @@ const handlers = {
 
     EndDefenderSelfRally: () => {
         // Обе стороны прошли Self-Rally → переход в Unit-Rally подфазу.
+        _hideSelfRallyChoose();   // планка «choose Unit to Self-Rally» и линии
         _clearAllSelfRallyHighlights();
         _clearSelfRallyState();
         State.rallySubPhase = 'unitRally';
@@ -768,6 +863,7 @@ const handlers = {
 
     EndAttackerUnitRally: () => {
         State.rallySide = 'defender';
+        _hideUnitRallyChoose();   // планка «choose Unit to Unit-Rally» и линии — до входа стороны defender
         _clearUnitRallyState();
         _clearAllUnitRallyHighlights();
         UIState.fadeButton('EndAttackerUnitRally');
@@ -776,6 +872,7 @@ const handlers = {
 
     EndDefenderUnitRally: () => {
         // Обе стороны прошли Unit-Rally → переход в DM-removal подфазу (step h правил).
+        _hideUnitRallyChoose();   // планка «choose Unit to Unit-Rally» и линии
         _clearAllUnitRallyHighlights();
         _clearUnitRallyState();
         if (UIState.buttons['EndDefenderUnitRally']) {      // кнопки были — подфаза завершена штатно
@@ -792,7 +889,7 @@ const handlers = {
         // Клик по подсвеченному DM-юниту: снимаем подсветку и помечаем "оставить DM".
         State.setUnit(ctx.unitId, 'dmRemovalHighlight', false);
         State.setUnit(ctx.unitId, 'DMkept', true);
-        UIState.setDMKeepLines(_dmKeepLinePoints());   // линия к выбранному юниту исчезает
+        UIState.setRallyBottomPlankLines(_dmKeepLinePoints());   // линия к выбранному юниту исчезает
         if (_dmKeepLinePoints().length === 0) _finishSubRallyPhaseDMChoice();   // выбран последний — линий нет
         console.log(`[RPh DM] ${ctx.unitId} opt-keep DM`);
         gameLog(`    #${ctx.unitId} ${State.units[ctx.unitId].type}: keeps DM`);
@@ -829,6 +926,9 @@ const handlers = {
         }
         _clearUnitRallyState();
         _refreshUnitRallyHighlights();
+        const points = _rallyUnitRallyLinePoints();   // после попытки набор юнитов мог сократиться
+        if (points.length === 0) _hideUnitRallyChoose();   // раллить некого — планки нет, остаётся кнопка End
+        else                     UIState.setRallyBottomPlankLines(points);
     },
 
     SelfRallyAttempt: async () => {
@@ -851,6 +951,7 @@ const handlers = {
         }
         _clearSelfRallyState();
         _refreshSelfRallyHighlights();
+        UIState.setRallyBottomPlankLines(_rallySelfRallyLinePoints());   // линии к юнитам, которые остались
         _autoEndSelfRallyIfNoneLeft();
     },
 
@@ -925,6 +1026,7 @@ const handlers = {
         if (cost === effectiveMF) {
             State.setUnit(uid, 'exhausted', true);   // cost === mf → становимся CX
             console.log(`[APh] ${uid} становится CX`);
+            gameLog(`Advance: ${uid} becomes CX`);
         }
 
         State.setUnit(uid, 'hex', targetHex);
@@ -937,6 +1039,8 @@ const handlers = {
         State.setUnit(uid, 'selectedForAdvance', false);
         State.advanceSelected = null;
         console.log(`[APh] ${uid} advanced to (${targetHex.col},${targetHex.row})`);
+        // Лог: юнит сделал Advance в гекс
+        gameLog(`Advance: ${uid} → ${hexLabel(targetHex.col, targetHex.row)}`);
         _markCCHexIfEnemyPresent(unit, targetHex);
         _updateHexControl(targetHex);
         _refreshDMAdjacency();   // A3.5
@@ -1025,6 +1129,7 @@ const handlers = {
                 if (u.movementCompleted)     State.setUnit(u.id, 'movementCompleted', false);
                 if (u.wasExhaustedLastTurn)  State.setUnit(u.id, 'wasExhaustedLastTurn', false);
                 if (u.doubleTime)            State.setUnit(u.id, 'doubleTime', false);
+                if (u.smokeAttempted)        State.setUnit(u.id, 'smokeAttempted', false);   // попытка дыма — одна на MPh
             }
         }
 
@@ -1036,6 +1141,7 @@ const handlers = {
             }
             State.residualFP = {};
             console.log('[MPh end] cleared Residual FP counters');
+            _removeSmokeGrenades();   // дым от гранат живёт только до конца той MPh, где поставлен
 
             // Очистить movementGroup / movementStackHex — иначе правило MOVE (у него нет phase-check)
             // срабатывает в следующих фазах при любом клике по гексу/кнопке.
@@ -1176,6 +1282,7 @@ const handlers = {
                     console.log(`[RtPh] ${u.id} must rout, KEU=[${keu.map(k => k.id).join(',')}]`);
                 }
             }
+            _refreshRoutChoose();   // вход в RtPh — планка «Choose Attacker Units to Rout» + линии
         }
 
         // Выход из RtPh: снять все rout-поля + overlay.
@@ -1191,9 +1298,14 @@ const handlers = {
                 if (u.routMinCostToShelter)  State.setUnit(u.id, 'routMinCostToShelter', null);
                 if (u.routComputed)          State.setUnit(u.id, 'routComputed', false);
                 if (u.inRouting)             State.setUnit(u.id, 'inRouting', false);
+                if (u.usedLowCrawl)          State.setUnit(u.id, 'usedLowCrawl', false);
                 if (u.escortingRouter)       State.setUnit(u.id, 'escortingRouter', null);
             }
             State.routingUnit = null;
+            // Выход из RtPh — убрать планку Rout и её линии.
+            UIState.hideRallyPlank('routChooseAttacker');
+            UIState.hideRallyPlank('routChooseDefender');
+            UIState.setRallyBottomPlankLines([]);
             State.pendingLowCrawl = false;
             UIState.setRoutLegalHexes([]);
             UIState.setRoutShelters([]);
@@ -1300,22 +1412,48 @@ const handlers = {
         else if (dist === 1) mfCost = 2;
         else {
             console.log(`[smoke] хекс (${targetHex.col},${targetHex.row}) слишком далеко — отмена`);
+            _refreshMGButtons();   // отказ — вернуть кнопку PlaceSmoke
+            return;
+        }
+
+        // Нельзя ставить дым в гекс, где уже лежит дым такого же или более высокого уровня — отказ без броска и без траты MF.
+        if (Rules.smokeLevelInHex(targetHex) >= Rules.SMOKE_LEVEL.smokeGrenade) {
+            gameLog(`Smoke: hex ${hexLabel(targetHex.col, targetHex.row)} already has smoke of equal or higher level — placement not allowed`);
+            _refreshMGButtons();   // отказ — вернуть кнопку PlaceSmoke
             return;
         }
 
         const results = Rules.rollSmokePlacementAttempts(State.units, State.movementGroup, mfCost);
+        // Никто не бросал — ни у кого в группе не хватает MF на этот гекс (свой гекс 1 MF, соседний 2 MF).
+        if (Object.keys(results).length === 0) {
+            gameLog(`Smoke: no unit in Move Group has ${mfCost} MF to place smoke in hex ${hexLabel(targetHex.col, targetHex.row)} (own hex costs 1 MF, adjacent hex 2 MF)`);
+            _refreshMGButtons();   // отказ — вернуть кнопку PlaceSmoke
+            return;
+        }
         let anySuccess = false;
 
         for (const [id, r] of Object.entries(results)) {
             _expend_mf(id, mfCost);
             State.setUnit(id, 'smokeAttempted', true);
+            // Лог: бросок на дым этого юнита
+            gameLog(`Smoke: ${id} dr ${r.rawDr}${r.cx ? ' +1 CX' : ''} = ${r.drmDr} vs SE ${r.smokeExponent} → ${r.success ? 'success' : 'failed'}`);
             if (r.success) anySuccess = true;
             if (r.mfEnded) {
                 State.setUnit(id, 'mf', 0);
                 State.setUnit(id, 'movementCompleted', true);
                 console.log(`[smoke] ${id}: original dr=6 → MPh ended`);
+                // Лог: исходная шестёрка заканчивает движение юнита
+                gameLog(`Smoke: ${id} rolled original 6 — its MPh ends`);
+                // Движение закончено — юнит выходит из группы, иначе при ходе группы он пойдёт с ней.
+                _setInMovementGroup(id, false);
+                // Убираем этот юнит из списка группы движения: оставляем в списке всех, кроме него.
+                const groupWithoutThisUnit = State.movementGroup.filter(unitIdInGroup => unitIdInGroup !== id);
+                State.movementGroup = groupWithoutThisUnit;
             }
         }
+        if (State.movementGroup.length === 0) State.movementStackHex = null;   // группа опустела
+        _refreshGroupPanel();   // панель группы — без выбывших юнитов
+        _refreshMGButtons();    // после траты MF на дым пересчитать кнопки: AM/DoubleTime исчезнут, если кто-то уже тратил MF
 
         if (anySuccess) _place_Smoke_if_possible(targetHex);
     },
@@ -1784,6 +1922,9 @@ function _calc_effect_for_targets_CC(list, side) {
         const eff     = finalDR < killNum ? 'kia' : finalDR === killNum ? 'reduce' : 'miss';
         console.log(`[CC] [${group.attackers}]→[${group.targets}]: FP ${atkFP}:${defFP} = ${col} (kill ${killNum}), DR=${dr}${drm ? `${drm>0?'+':''}${drm}` : ''}=${finalDR} → ${eff}`);
 
+        // Лог: соотношение сил, бросок и итог атаки
+        gameLog(`CC: [${group.attackers}] → [${group.targets}]: FP ${atkFP}:${defFP} (${col}, kill ${killNum}), DR ${dr}${drm ? `${drm > 0 ? '+' : ''}${drm}` : ''} = ${finalDR} → ${eff}`);
+
         switch (eff) {
             case 'kia':
                 for (const uid of group.targets) result[uid] = 'kia';
@@ -1897,10 +2038,14 @@ function _finalizeCCHex() {
             }
         }
         console.log(`[CC] hex (${hex.col},${hex.row}) → Melee`);
+        // Лог: гекс остался в Melee
+        gameLog(`CC: hex ${hexLabel(hex.col, hex.row)} → Melee (both sides remain)`);
     } else {
         State.ccHexes = State.ccHexes.filter(h => !isSameHex(h, hex)); // удаляем гекс из СС гексов
         UIState.setCCHexes(State.ccHexes);
         console.log(`[CC] hex (${hex.col},${hex.row}) resolved`);
+        // Лог: бой в гексе закончен
+        gameLog(`CC: hex ${hexLabel(hex.col, hex.row)} resolved`);
     }
     State.currentCCHex = null;
     State.ambushSide = null;
@@ -1938,6 +2083,41 @@ function _refreshTransferPanel() {
     UIState.showTransferPanel(units);
 }
 
+// Оружие можно передать: хозяин — своей стороны, и в гексе есть другой свой пехотинец в Good Order.
+function _isTransferableBy(w, side) {
+    if (w.category !== 'carried' || !w.possessorId) return false;
+    const owner = State.units[w.possessorId];
+    if (!owner || owner.side !== side) return false;
+    return Object.values(State.units).some(u =>
+        u.category === 'infantry' && u.side === side &&
+        !u.broken && !u.pinned &&
+        u.id !== w.possessorId &&
+        isSameHex(u.hex, w.hex)
+    );
+}
+
+// Центры оружия (мировые координаты), которое можно передать, — концы красных линий от планки.
+function _rallyTransferLinePoints() {
+    return Object.values(State.units)
+        .filter(w => _isTransferableBy(w, State.rallySide))
+        .map(w => ({ x: w.x + UNIT_IMAGE_SIZE / 2, y: w.y + UNIT_IMAGE_SIZE / 2 }));
+}
+
+// Планка «choose Weapon to transfer» + линии. Если передавать нечего — планки нет, остаётся только кнопка End.
+function _showTransferChoose() {
+    const points = _rallyTransferLinePoints();
+    if (points.length === 0) return;
+    UIState.showRallyPlank(State.rallySide === 'attacker' ? 'transferChooseAttacker' : 'transferChooseDefender');
+    UIState.setRallyBottomPlankLines(points);   // планка рисуется первой — линии берут её центр
+}
+
+// Убирает планку «choose Weapon to transfer» (обе стороны) и красные линии.
+function _hideTransferChoose() {
+    UIState.setRallyBottomPlankLines([]);
+    UIState.hideRallyPlank('transferChooseAttacker');
+    UIState.hideRallyPlank('transferChooseDefender');
+}
+
 // Если оба слота заполнены — выполнить transfer и очистить.
 function _applyTransferIfReady() {
     if (!State.idTransferSelectedUnit || !State.idUnitToGetWeapon) return;
@@ -1948,6 +2128,9 @@ function _applyTransferIfReady() {
     gameLog(`    weapon #${State.idTransferSelectedUnit} ${w.type} transferred to #${State.idUnitToGetWeapon}`);
     _clearTransferSelection();
     _refreshTransferPanel();
+    const points = _rallyTransferLinePoints();   // после передачи набор «можно передать» мог измениться
+    if (points.length === 0) _hideTransferChoose();
+    else                     UIState.setRallyBottomPlankLines(points);
 }
 
 // Планка пропущенной подфазы Rally: пока она висит, NextPhase, Save и Load неактивны; через паузу — следующая подфаза.
@@ -2022,6 +2205,30 @@ function _enterRecoveryForCurrentSide() {
     }
     console.log(`[RPh] ${State.rallySide} recovery starts`);
     gameLog(`Rally: ${State.rallySide} Recovery`);
+    UIState.showRallyPlank(State.rallySide === 'attacker' ? 'recoveryChooseAttacker' : 'recoveryChooseDefender');
+    UIState.setRallyBottomPlankLines(_rallyRecoveryLinePoints());   // планка рисуется первой — линии берут её центр
+}
+
+// Центры оружия (мировые координаты), которое сейчас можно рекаверить — концы красных линий от планки.
+// Подсветка Repair идёт через тот же recoveryHighlight, поэтому функция годится и для Repair.
+function _rallyRecoveryLinePoints() {
+    return Object.values(State.units)
+        .filter(w => w.category === 'carried' && w.recoveryHighlight)
+        .map(w => ({ x: w.x + UNIT_IMAGE_SIZE / 2, y: w.y + UNIT_IMAGE_SIZE / 2 }));
+}
+
+// Убирает планку «choose Weapon to repair» (обе стороны) и красные линии.
+function _hideRepairChoose() {
+    UIState.setRallyBottomPlankLines([]);
+    UIState.hideRallyPlank('repairChooseAttacker');
+    UIState.hideRallyPlank('repairChooseDefender');
+}
+
+// Убирает планку «choose Weapon to recover» (обе стороны) и красные линии.
+function _hideRecoveryChoose() {
+    UIState.setRallyBottomPlankLines([]);
+    UIState.hideRallyPlank('recoveryChooseAttacker');
+    UIState.hideRallyPlank('recoveryChooseDefender');
 }
 
 // Полная очистка recoveryHighlight у всех weapons — при переходе из recovery-подфазы наружу.
@@ -2159,7 +2366,7 @@ function _enterDMRemoval() {
     }
     if (candidates.length > 0) {
         UIState.showRallyPlank('dmKeepChoose');
-        UIState.setDMKeepLines(_dmKeepLinePoints());   // красные линии планка → юниты
+        UIState.setRallyBottomPlankLines(_dmKeepLinePoints());   // красные линии планка → юниты
     } else {
         UIState.showRallyPlank('rallyEnded');          // выбирать некого — сразу итоговая планка
     }
@@ -2170,7 +2377,7 @@ function _finishSubRallyPhaseDMChoice() {
     for (const u of Object.values(State.units)) {
         if (u.dmRemovalHighlight) State.setUnit(u.id, 'dmRemovalHighlight', false);
     }
-    UIState.setDMKeepLines([]);
+    UIState.setRallyBottomPlankLines([]);
     UIState.hideRallyPlank('dmKeepChoose');
     UIState.showRallyPlank('rallyEnded');
 }
@@ -2180,6 +2387,20 @@ function _dmKeepLinePoints() {
     return Object.values(State.units)
         .filter(u => u.dmRemovalHighlight)
         .map(u => ({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2 }));
+}
+
+// Центры юнитов (мировые координаты), которые сейчас можно раллить самостоятельно, — концы красных линий от планки.
+function _rallySelfRallyLinePoints() {
+    return Object.values(State.units)
+        .filter(u => u.category === 'infantry' && u.selfRallyHighlight)
+        .map(u => ({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2 }));
+}
+
+// Убирает планку «choose Unit to Self-Rally» (обе стороны) и красные линии.
+function _hideSelfRallyChoose() {
+    UIState.setRallyBottomPlankLines([]);
+    UIState.hideRallyPlank('selfRallyChooseAttacker');
+    UIState.hideRallyPlank('selfRallyChooseDefender');
 }
 
 // Если после попытки SelfRally никого не осталось в highlight — автоматом завершаем подфазу стороны.
@@ -2223,6 +2444,8 @@ function _enterSelfRallyForCurrentSide() {
     console.log(`[RPh] ${State.rallySide} self-rally starts`);
     gameLog(`Rally: ${State.rallySide} Self-Rally`);
     _logSelfRallyConditionsForLog(State.rallySide);
+    UIState.showRallyPlank(State.rallySide === 'attacker' ? 'selfRallyChooseAttacker' : 'selfRallyChooseDefender');
+    UIState.setRallyBottomPlankLines(_rallySelfRallyLinePoints());   // планка рисуется первой — линии берут её центр
 }
 
 // Юнит eligible для unit-rally: broken, свой, не израсходовал action, не-лидер,
@@ -2275,6 +2498,20 @@ function _clearAllUnitRallyHighlights() {
     }
 }
 
+// Центры юнитов (мировые координаты), которых сейчас можно раллить лидером, — концы красных линий от планки.
+function _rallyUnitRallyLinePoints() {
+    return Object.values(State.units)
+        .filter(u => u.category === 'infantry' && u.unitRallyHighlight)
+        .map(u => ({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2 }));
+}
+
+// Убирает планку «choose Unit to Unit-Rally» (обе стороны) и красные линии.
+function _hideUnitRallyChoose() {
+    UIState.setRallyBottomPlankLines([]);
+    UIState.hideRallyPlank('unitRallyChooseAttacker');
+    UIState.hideRallyPlank('unitRallyChooseDefender');
+}
+
 function _clearUnitRallyState() {
     if (State.unitRallyUnit && State.units[State.unitRallyUnit]) {
         State.setUnit(State.unitRallyUnit, 'unitRallySelected', false);
@@ -2316,6 +2553,8 @@ function _enterUnitRallyForCurrentSide() {
     console.log(`[RPh] ${State.rallySide} unit-rally starts`);
     gameLog(`Rally: ${State.rallySide} Unit Rally`);
     _logUnitRallyConditionsForLog(State.rallySide);
+    UIState.showRallyPlank(State.rallySide === 'attacker' ? 'unitRallyChooseAttacker' : 'unitRallyChooseDefender');
+    UIState.setRallyBottomPlankLines(_rallyUnitRallyLinePoints());   // планка рисуется первой — линии берут её центр
 }
 
 // Если после попытки Repair не осталось подсвеченных weapon'ов — auto-end подфазы стороны.
@@ -2359,6 +2598,8 @@ function _enterRepairForCurrentSide() {
     }
     console.log(`[RPh] ${State.rallySide} repair starts`);
     gameLog(`Rally: ${State.rallySide} Repair`);
+    UIState.showRallyPlank(State.rallySide === 'attacker' ? 'repairChooseAttacker' : 'repairChooseDefender');
+    UIState.setRallyBottomPlankLines(_rallyRecoveryLinePoints());   // планка рисуется первой — линии берут её центр
 }
 
 // Вход в Transfer-подфазу: кнопка attacker'а.
@@ -2366,6 +2607,7 @@ function startSubRallyTransfer() {
     UIState.addButton('EndAttackerTransfer', { x: 10, y: 200, label: 'EndAttackerTransfer' });
     console.log('[RPh] attacker transfer starts');
     gameLog('Rally: attacker Transfer');
+    _showTransferChoose();
 }
 
 // Помечает хекс как CC-hex если там есть enemy infantry (после Advance-хода).
@@ -2379,6 +2621,8 @@ function _markCCHexIfEnemyPresent(unit, targetHex) {
     if (State.ccHexes.some(h => isSameHex(h, targetHex))) return;
 
     State.ccHexes.push({ col: targetHex.col, row: targetHex.row });
+    // Лог: в этом гексе после Advance будет Close Combat
+    gameLog(`Advance: ${unit.id} entered enemy hex ${hexLabel(targetHex.col, targetHex.row)} — Close Combat pending`);
     // Не рисуем сейчас — подсветка только в CCPh (см. NextPhase 'closeCombat' entry).
     console.log(`[APh→CC] ${unit.id} advanced into enemy hex — CC pending at (${targetHex.col},${targetHex.row})`);
 }
@@ -2467,6 +2711,20 @@ function _refreshDMAdjacency() {
     }
 }
 
+// Раут: каждое оружие юнита, чей вес (portagePoints) больше грузоподъёмности юнита (ipc),
+// падает на землю в гексе юнита и теряет хозяина. Оружие полегче остаётся у юнита.
+function _dropOverweightWeaponsForRout(unit) {
+    for (const w of Object.values(State.units)) {
+        if (w.category !== 'carried') continue;
+        if (w.possessorId !== unit.id) continue;
+        const weight = w.portagePoints !== undefined ? w.portagePoints : 0;
+        if (weight <= unit.ipc) continue;   // унести может — оставляем
+        State.setUnit(w.id, 'possessorId', null);
+        State.setUnit(w.id, 'hex', unit.hex);   // лежит там, где юнит его бросил
+        gameLog(`Rout: ${unit.id} drops ${w.id} (${weight} PP > IPC ${unit.ipc}) in ${hexLabel(unit.hex.col, unit.hex.row)}`);
+    }
+}
+
 function _applyRoutMove(unit, targetHex, isWoodsRoad) {
     if (State.pendingLowCrawl) {
         State.setUnit(unit.id, 'mf', 0);
@@ -2489,6 +2747,13 @@ function _applyRoutMove(unit, targetHex, isWoodsRoad) {
         State.setUnit(escort.id, 'hex', targetHex);
         console.log(`[RtPh] escort ${escort.id} → (${targetHex.col},${targetHex.row})`);
     }
+    // Possessed weapons едут с possessor'ом (и с сопровождающим лидером, если он есть).
+    Object.values(State.units).forEach(w => {
+        if (w.category !== 'carried') return;
+        const ownedByRouter = w.possessorId === unit.id;
+        const ownedByEscort = escort !== undefined && w.possessorId === escort.id;
+        if (ownedByRouter || ownedByEscort) State.setUnit(w.id, 'hex', targetHex);
+    });
     // Out-of-bounds — за границы карты (пример: раут в off-map hex): элиминация.
     if (_isOutOfBounds(targetHex)) {
         _eliminateIfOutOfBounds(unit.id);
@@ -2679,6 +2944,34 @@ function _finalizeRoutState() {
     UIState.removeButton('LowCrawl');
     State.pendingLowCrawl = false;
     State.routingUnit = null;
+    _refreshRoutChoose();   // раут юнита закончен — пересчитать линии / переключить планку на Defender
+}
+
+// Нижняя планка Rout-фазы: «Choose Attacker/Defender Units to Rout» + красные линии от планки
+// к центрам юнитов, которым ещё надо раутиться (mustRout). Сначала Attacker, затем Defender —
+// так же, как в правиле attackerFirst в interpreter.js.
+function _refreshRoutChoose() {
+    UIState.hideRallyPlank('routChooseAttacker');
+    UIState.hideRallyPlank('routChooseDefender');
+    UIState.setRallyBottomPlankLines([]);
+
+    // Пока какой-то юнит выполняет раут (кнопка EndRout активна), выбирать другие нельзя — планку не показываем.
+    const activeRouterExists = State.routingUnit !== null && State.units[State.routingUnit] !== undefined;
+    if (activeRouterExists) return;
+
+    // Берём сторону, у которой остались юниты с mustRout: Attacker первым, потом Defender.
+    const mustRoutUnits = Object.values(State.units).filter(u => u.mustRout === true);
+    let side = null;
+    if (mustRoutUnits.some(u => u.side === 'attacker')) side = 'attacker';
+    else if (mustRoutUnits.some(u => u.side === 'defender')) side = 'defender';
+    if (side === null) return;   // раутиться больше некому — планка остаётся скрытой
+
+    UIState.showRallyPlank(side === 'attacker' ? 'routChooseAttacker' : 'routChooseDefender');
+    // Линии идут к центрам юнитов (не гексов): та же формула, что в остальных планках Rally.
+    const points = mustRoutUnits
+        .filter(u => u.side === side)
+        .map(u => ({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2 }));
+    UIState.setRallyBottomPlankLines(points);
 }
 
 // Строка итога по одной подгруппе FG (или по всей FG в no-LoS сценарии).
@@ -3040,14 +3333,30 @@ function _attackerInfantryInHex(targetHex) {
     );
 }
 
-// Пытается положить дым в хекс. Если уже есть дым — не заменяет (MVP).
+// Кладёт дым от гранат в хекс. Проверка уровня уже сделана в PlaceSmokeTarget до броска.
 // Ключ dynamicTerrain должен быть в формате "col-row" (с тире) — так же как в hexMap, иначе terrainAt не найдёт.
 function _place_Smoke_if_possible(hex) {
     const hexKey = `${hex.col}-${hex.row}`;
     const existing = State.dynamicTerrain[hexKey] ?? [];
-    if (existing.some(t => t === 'smoke')) return;
-    State.dynamicTerrain[hexKey] = [...existing, 'smoke'];
+    State.dynamicTerrain[hexKey] = [...existing, 'smokeGrenade'];
     UIState.setSmoke(hex);
+    // Лог: дым поставлен
+    gameLog(`Smoke placed in hex ${hexLabel(hex.col, hex.row)}`);
+}
+
+// Конец MPh: убрать дым от гранат ('smokeGrenade') — метку и рисунок в каждом таком гексе.
+// В гексе может быть только один дым, поэтому рисунок однозначно определяется гексом.
+function _removeSmokeGrenades() {
+    for (const hexKey of Object.keys(State.dynamicTerrain)) {
+        const tags = State.dynamicTerrain[hexKey];
+        if (!tags.includes('smokeGrenade')) continue;
+        const rest = tags.filter(t => t !== 'smokeGrenade');
+        if (rest.length === 0) delete State.dynamicTerrain[hexKey];
+        else State.dynamicTerrain[hexKey] = rest;
+        const [col, row] = hexKey.split('-').map(Number);
+        UIState.clearSmoke({ col, row });
+        gameLog(`MPh end: smoke grenade removed from ${hexKey}`);
+    }
 }
 
 // Централизованная трата MF — любое действие, расходующее MF юнита
@@ -3055,13 +3364,19 @@ function _place_Smoke_if_possible(hex) {
 // и сбрасывает историю огня.
 function _expend_mf(unitId, cost) {
     const u = State.units[unitId];
-    const newMf = u.mf - cost;
+    // Сначала тратится свой MF, недостающее — из бонуса лидера (если лидер в группе движения), как при обычном ходе.
+    const leaderInGroup = Rules.hasLeader(State.movementGroup, State.units);
+    const fromOwnMf = Math.min(u.mf, cost);
+    const fromLeaderBonus = leaderInGroup ? Math.min(u.leaderBonus, cost - fromOwnMf) : 0;
+    const newMf = u.mf - (cost - fromLeaderBonus);
+    const leaderBonusLeft = leaderInGroup ? u.leaderBonus - fromLeaderBonus : 0;
     State.setUnit(unitId, 'mf', newMf);
+    if (fromLeaderBonus > 0) State.setUnit(unitId, 'leaderBonus', u.leaderBonus - fromLeaderBonus);
     State.setUnit(unitId, 'mf_spent_in_current_hex', u.mf_spent_in_current_hex + cost);
     State.setUnit(unitId, 'hasStartedMoving', true);
     State.fired_from_on_target_in_hex = {};
     State.mfspent = true;
-    if (newMf === 0) State.setUnit(unitId, 'movementCompleted', true);   // MF исчерпан → MPh закончена
+    if (newMf === 0 && leaderBonusLeft === 0) State.setUnit(unitId, 'movementCompleted', true);   // MF и бонус лидера исчерпаны → MPh закончена
 
     // юнит потративший MF становится валидной целью DFF (правило 3.3.3)
     if (!State.moved_movement_group) State.moved_movement_group = [];

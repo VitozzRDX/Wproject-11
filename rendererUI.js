@@ -7,9 +7,9 @@ let uiLayer;
 let worldFxLayer;
 let ccLayer;                        // world-anchored, ПОД юнитами — только для CC-хекс подсветки
 const losLines = [];
-const dmKeepLines = [];       // красные линии от планки «keep DM» к юнитам
-let dmKeepPoints = [];        // центры юнитов (мировые координаты), к которым ведут линии
-let dmPlankCenter = null;     // центр планки «keep DM» в координатах экрана
+const rallyBottomPlankLines = [];           // красные линии от нижней планки Rally к юнитам
+let rallyBottomPlankLinePoints = [];        // центры юнитов (мировые координаты), к которым ведут линии
+let rallyBottomPlankCenter = null;          // центр нижней планки Rally в координатах экрана
 // Отображаемые тексты кнопок по их label-ключу. Используется в drawButton как источник
 // текста по умолчанию (можно переопределить через def.text).
 const BUTTON_TEXT = {
@@ -31,6 +31,10 @@ const BUTTON_TEXT = {
 };
 
 // Планки подфаз Rally на месте двух кнопок End… (y — как у кнопок подфазы).
+// Значок на нижних планках Rally: белый силуэт солдат. Область рисунка внутри холста 192×192 вырезаем, чтобы не тратить место на прозрачные поля.
+const RALLY_BOTTOM_ICON = './graf/asl_soldiers_white_centered_192x192(1).png';
+const RALLY_BOTTOM_ICON_CROP = { x: 16, y: 43, width: 160, height: 106 };
+
 const RALLY_PLANKS = {
     recoverySkipped: { y: 100, text: 'Rally Recovery Phase skipped - nothing to Recover' },
     recoveryEnded:   { y: 100, text: 'Rally Recovery ended' },
@@ -42,6 +46,18 @@ const RALLY_PLANKS = {
     unitRallySkipped: { y: 300, text: 'Rally Unit-Rally Phase skipped - nobody to Rally' },
     unitRallyEnded:   { y: 300, text: 'Rally Unit-Rally ended' },
     dmKeepChoose:     { bottomCenter: true, text: 'Choose which unit to keep DM' },
+    recoveryChooseAttacker: { bottomCenter: true, text: 'Attacker choose Weapon to recover' },
+    recoveryChooseDefender: { bottomCenter: true, text: 'Defender choose Weapon to recover' },
+    repairChooseAttacker: { bottomCenter: true, text: 'Attacker choose Weapon to repair' },
+    repairChooseDefender: { bottomCenter: true, text: 'Defender choose Weapon to repair' },
+    selfRallyChooseAttacker: { bottomCenter: true, text: 'Attacker choose Unit to Self-Rally' },
+    selfRallyChooseDefender: { bottomCenter: true, text: 'Defender choose Unit to Self-Rally' },
+    unitRallyChooseAttacker: { bottomCenter: true, text: 'Attacker choose Unit to Unit-Rally' },
+    unitRallyChooseDefender: { bottomCenter: true, text: 'Defender choose Unit to Unit-Rally' },
+    transferChooseAttacker: { bottomCenter: true, text: 'Attacker choose Weapon to transfer' },
+    transferChooseDefender: { bottomCenter: true, text: 'Defender choose Weapon to transfer' },
+    routChooseAttacker: { bottomCenter: true, text: 'Choose Attacker Units to Rout' },
+    routChooseDefender: { bottomCenter: true, text: 'Choose Defender Units to Rout' },
     rallyEnded:       { y: 350, text: 'Rally Phase is ended. Press NEXT PHASE', white: true },
 };
 
@@ -78,6 +94,7 @@ const targetPanelNodes = [];       // Konva-ноды панели целей п�
 const ccAttackPanelsNodes = [];    // Konva-ноды горизонтальных VS-панелей CC-атак
 let hoverFPNode = null;            // Konva.Text итогового FP у hex'а-цели при hover
 const smokeNodes       = [];       // Konva-группы анимированного дыма (нужны для cleanAll + save/load)
+const smokeByHex = {};   // "col-row" → { group, anim }: в гексе всегда не больше одного дыма
 
 // 3×3 позиции точек на лицах 1-6. [col, row] где col/row ∈ {0,1,2}.
 const DIE_PIPS = {
@@ -186,13 +203,14 @@ export const RendererUI = {
             if (action === 'hideAmbushInfoPlank') RendererUI.removeAmbushInfoPlank();
             if (action === 'showRallyPlank')  RendererUI.drawRallyPlank(label);
             if (action === 'hideRallyPlanks') RendererUI.removeRallyPlanks();
-            if (action === 'setDMKeepLines')  RendererUI.drawDMKeepLines(data.points);
+            if (action === 'setRallyBottomPlankLines')  RendererUI.drawRallyBottomPlankLines(data.points);
             if (action === 'hideRallyPlank')  RendererUI.removeRallyPlank(label);
             if (action === 'flashLOS')       RendererUI.drawLOSLine(data.from, data.to, data.color);
             if (action === 'clearLOS')       RendererUI.clearLOS();
             if (action === 'flashHitPoints') RendererUI.drawHitPoints(data);
             if (action === 'setResidualFP')  RendererUI.drawResidualCounter(data.hex, data.fp);
             if (action === 'setSmoke')       RendererUI.drawSmoke(data.hex);
+            if (action === 'clearSmoke')     RendererUI.removeSmoke(data.hex);
             if (action === 'setRoutLegalHexes') RendererUI.drawRoutLegalHexes(data.hexes);
             if (action === 'setRoutShelters')   RendererUI.drawRoutShelters(data.hexes);
             if (action === 'setRoutPathHexes')  RendererUI.drawRoutPathHexes(data.hexes);
@@ -268,7 +286,21 @@ export const RendererUI = {
             });
         }, worldFxLayer);
         anim.start();
+        smokeByHex[`${hex.col}-${hex.row}`] = { group, anim };
         return { group, anim };
+    },
+
+    // Остановить анимацию и уничтожить рисунок дыма в одном гексе.
+    removeSmoke(hex) {
+        const key = `${hex.col}-${hex.row}`;
+        const entry = smokeByHex[key];
+        if (!entry) return;
+        entry.anim.stop();
+        entry.group.destroy();
+        const i = smokeNodes.indexOf(entry.group);
+        if (i !== -1) smokeNodes.splice(i, 1);   // убрать и из общего списка (его использует cleanAll)
+        delete smokeByHex[key];
+        worldFxLayer.batchDraw();
     },
 
     drawResidualCounter(hex, fp) {
@@ -471,8 +503,8 @@ export const RendererUI = {
         const gap = 4;
         const totalH = units.length * (uh + gap) - gap;
         const stage = uiLayer.getStage();
-        const panelX = stage.width() - uw - 24;
-        const panelY = 60;
+        const panelX = stage.width() - 122 - uw / 2 + 15;   // центр под крутилкой, плюс 15 px вправо (ручная подгонка)
+        const panelY = 170;                                  // под крутилкой, на 30 px выше прежних 200 (ручная подгонка)
 
         const panel = new Konva.Group({ x: panelX, y: panelY, name: 'transferPanel' });
         panel.add(new Konva.Rect({
@@ -955,30 +987,45 @@ export const RendererUI = {
     // Чёрный фон с прозрачностью (как у Ambush-планки), белый текст по центру в две строки.
     drawRallyPlank(key) {
         const { y, text, bottomCenter, white } = RALLY_PLANKS[key];
-        const W = 290, H = 36;
+        const W = bottomCenter ? 330 : 290, H = 36;      // нижние планки шире — слева значок
         const px = bottomCenter ? (window.innerWidth - W) / 2 : 10;       // по центру экрана или у левого края
         const py = bottomCenter ? window.innerHeight - H - 70 : y;        // внизу с отступом 70 px или фиксированный y
-        if (bottomCenter) dmPlankCenter = { x: px + W / 2, y: py + H / 2 };   // запоминаем для линий
+        if (bottomCenter) rallyBottomPlankCenter = { x: px + W / 2, y: py + H / 2 };   // запоминаем для линий
         const bg = new Konva.Rect({
             x: px, y: py, width: W, height: H,
-            fill: white ? 'rgba(255,255,255,0.9)' : 'rgba(0,0,0,0.7)', cornerRadius: 4,
+            fill: white ? 'rgba(255,255,255,0.9)' : (bottomCenter ? '#000' : 'rgba(0,0,0,0.7)'), cornerRadius: 4,   // нижняя планка непрозрачная
             name: `rallyPlank rallyPlank-${key}`, listening: false,      // второе имя — для удаления по ключу
         });
+        // Значок слева и сдвиг текста вправо — только у нижних планок.
+        const ICON_H = H - 8;
+        const iconScale = ICON_H / RALLY_BOTTOM_ICON_CROP.height;
+        const iconW = RALLY_BOTTOM_ICON_CROP.width * iconScale;
+        const textX = bottomCenter ? px + 8 + iconW + 8 : px;                       // текст правее значка
+        const textW = bottomCenter ? W - (8 + iconW + 8) - 8 : W;
         const txt = new Konva.Text({
-            x: px, y: py, width: W, height: H,
+            x: textX, y: py, width: textW, height: H,
             text, fill: white ? '#000' : '#fff', fontSize: 12, align: 'center', verticalAlign: 'middle',
             name: `rallyPlank rallyPlank-${key}`, listening: false,
         });
         uiLayer.add(bg);
         uiLayer.add(txt);
+        if (bottomCenter) {
+            const icon = getImage(RALLY_BOTTOM_ICON);
+            if (icon) uiLayer.add(new Konva.Image({
+                image: icon, crop: RALLY_BOTTOM_ICON_CROP,
+                x: px + 8, y: py + 4,
+                width: iconW, height: ICON_H,
+                name: `rallyPlank rallyPlank-${key}`, listening: false,      // те же имена, чтобы убираться вместе с планкой
+            }));
+        }
         uiLayer.batchDraw();
     },
 
     removeRallyPlanks() {
         if (!uiLayer) return;
-        dmKeepPoints = [];
-        dmPlankCenter = null;
-        RendererUI.refreshDMKeepLines();   // точек нет — линии стираются
+        rallyBottomPlankLinePoints = [];
+        rallyBottomPlankCenter = null;
+        RendererUI.refreshRallyBottomPlankLines();   // точек нет — линии стираются
         uiLayer.find('.rallyPlank').forEach(n => n.destroy());
         uiLayer.batchDraw();
     },
@@ -990,42 +1037,42 @@ export const RendererUI = {
         uiLayer.batchDraw();
     },
 
-    // Рисует красные линии от центра планки «keep DM» к точкам. Вызывается при входе в DM-removal и при клике по юниту.
-    drawDMKeepLines(points) {
-        dmKeepPoints = points;
-        RendererUI.refreshDMKeepLines();
+    // Рисует красные линии от центра нижней планки Rally к точкам. Вызывается при входе в DM-removal / Recovery и при смене набора целей.
+    drawRallyBottomPlankLines(points) {
+        rallyBottomPlankLinePoints = points;
+        RendererUI.refreshRallyBottomPlankLines();
     },
 
-    // Перерисовывает красные линии от планки «keep DM» к юнитам с нуля.
-    // Вызывается: из drawDMKeepLines (вход в DM-removal и клик по юниту), из scrollLoop (камера сдвинулась)
+    // Перерисовывает красные линии от нижней планки Rally к юнитам с нуля.
+    // Вызывается: из drawRallyBottomPlankLines (вход в DM-removal / Recovery и смена набора целей), из scrollLoop (камера сдвинулась)
     // и из removeRallyPlanks (конец Rally, точек уже нет — линии просто стираются).
-    refreshDMKeepLines() {
+    refreshRallyBottomPlankLines() {
         // 1. Стираем линии, нарисованные предыдущим вызовом этого же метода.
         //    Проще нарисовать заново, чем двигать существующие. При первом вызове стирать нечего.
-        dmKeepLines.forEach(l => l.destroy());
-        dmKeepLines.length = 0;
+        rallyBottomPlankLines.forEach(l => l.destroy());
+        rallyBottomPlankLines.length = 0;
 
         // 2. Планки на экране нет — линии не нужны (после стирания выше слой остаётся чистым).
-        if (!dmPlankCenter) { worldFxLayer.batchDraw(); return; }
+        if (!rallyBottomPlankCenter) { worldFxLayer.batchDraw(); return; }
 
         // 3. Начало линии — центр планки. Планка лежит в uiLayer и привязана к экрану,
         //    а линии рисуются в worldFxLayer, который двигается вместе с картой.
         //    uiLayer сдвинут на минус сдвиг камеры (main.js: uiLayer.x(-stage.x())),
         //    поэтому «экранная точка + uiLayer.x()» = та же точка в мировых координатах.
-        const fromX = dmPlankCenter.x + uiLayer.x();
-        const fromY = dmPlankCenter.y + uiLayer.y();
+        const fromX = rallyBottomPlankCenter.x + uiLayer.x();
+        const fromY = rallyBottomPlankCenter.y + uiLayer.y();
 
-        // 4. Концы линий — dmKeepPoints: центры юнитов в мировых координатах.
-        //    Их считает engine (_dmKeepLinePoints), передаёт через UIState.setDMKeepLines,
-        //    а drawDMKeepLines кладёт в dmKeepPoints перед вызовом этого метода.
+        // 4. Концы линий — rallyBottomPlankLinePoints: центры юнитов в мировых координатах.
+        //    Их считает engine (_dmKeepLinePoints / _rallyRecoveryLinePoints), передаёт через UIState.setRallyBottomPlankLines,
+        //    а drawRallyBottomPlankLines кладёт в rallyBottomPlankLinePoints перед вызовом этого метода.
         //    По одной красной линии толщиной 1, как у LoS; listening:false — клики проходят сквозь линию.
-        for (const p of dmKeepPoints) {
+        for (const p of rallyBottomPlankLinePoints) {
             const line = new Konva.Line({
                 points: [fromX, fromY, p.x, p.y],
                 stroke: 'red', strokeWidth: 1, listening: false,
             });
             worldFxLayer.add(line);
-            dmKeepLines.push(line);   // запоминаем, чтобы стереть при следующем вызове
+            rallyBottomPlankLines.push(line);   // запоминаем, чтобы стереть при следующем вызове
         }
 
         // 5. Один раз перерисовываем слой после всех линий.
@@ -1206,6 +1253,16 @@ export const RendererUI = {
             name: `img-${name}`,
         });
         uiLayer.add(node);
+        // Значки стороны всегда лежат поверх крутилки, в каком бы порядке ни загрузились картинки.
+        if (name === 'sideAllied' || name === 'sideAxis') {
+            node.moveToTop();
+        }
+        if (name === 'turnphase') {
+            const allied = uiLayer.findOne('.img-sideAllied');
+            const axis   = uiLayer.findOne('.img-sideAxis');
+            if (allied) allied.moveToTop();
+            if (axis)   axis.moveToTop();
+        }
         if (name === 'turnphase') {
             console.log(`[turnphase] center = (${node.x()}, ${node.y()}), img ${img.width}x${img.height}`);
         }

@@ -144,6 +144,11 @@ export const UIState = {
         this.subscribers.forEach(sub => sub('setSmoke', null, { hex }));
     },
 
+    // Стереть рисунок дыма в одном гексе (метку в dynamicTerrain снимает engine).
+    clearSmoke(hex) {
+        this.subscribers.forEach(sub => sub('clearSmoke', null, { hex }));
+    },
+
     setRoutLegalHexes(hexes) {
         this.subscribers.forEach(sub => sub('setRoutLegalHexes', null, { hexes }));
     },
@@ -195,9 +200,9 @@ export const UIState = {
     hideRallyPlanks() {
         this.subscribers.forEach(sub => sub('hideRallyPlanks', null, {}));
     },
-    // Красные линии от планки DM к центрам юнитов. points: [{x, y}] — центры юнитов в мировых координатах.
-    setDMKeepLines(points) {
-        this.subscribers.forEach(sub => sub('setDMKeepLines', null, { points }));
+    // Красные линии от нижней планки Rally (DM / Recovery) к центрам юнитов. points: [{x, y}] — центры юнитов в мировых координатах.
+    setRallyBottomPlankLines(points) {
+        this.subscribers.forEach(sub => sub('setRallyBottomPlankLines', null, { points }));
     },
     // Убрать одну планку Rally по ключу (остальные остаются).
     hideRallyPlank(key) {

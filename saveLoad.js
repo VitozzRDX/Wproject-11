@@ -176,7 +176,7 @@ function _restoreHillCounter() {
 // визуальные ноды — нужно заново дёрнуть setSmoke для каждого hex с тегом 'smoke'.
 function _restoreSmokeVisuals() {
     for (const [key, tags] of Object.entries(State.dynamicTerrain ?? {})) {
-        if (!tags.includes('smoke')) continue;
+        if (!tags.includes('smokeGrenade')) continue;
         const [col, row] = key.split('-').map(Number);
         UIState.setSmoke({ col, row });
     }

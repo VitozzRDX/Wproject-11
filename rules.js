@@ -281,8 +281,22 @@ const HINDRANCE_TERRAINS = ['orchard', 'grain', 'brush'];
 
 // DRM для дыма (fire through/into). Fire out of smoke — константа +1.
 const SMOKE_DRM = {
-    smoke: 2,
+    smokeGrenade: 2,   // ½" Smoke от дымовых гранат
 };
+
+// Уровень дыма по типу. Новый дым нельзя ставить в гекс, где уже есть дым такого же или более высокого уровня.
+const SMOKE_LEVEL = {
+    smokeGrenade: 1,
+};
+
+// Наибольший уровень дыма в гексе (0 — дыма нет).
+function smokeLevelInHex(hex) {
+    const levels = terrainAt(hex.col, hex.row)
+        .filter(t => SMOKE_LEVEL[t] !== undefined)
+        .map(t => SMOKE_LEVEL[t]);
+    if (levels.length === 0) return 0;
+    return Math.max(...levels);
+}
 
 // Smoke DRM вдоль LoS: в хексах пути — +DRM (through/into), в shooter hex — +1 (out of)
 function _calcSmokeDRM(sHex, targetHex, hexPath) {
@@ -1437,6 +1451,7 @@ function mustRout(unit, units, orchardInSeason = false) {
     if (openGround) {
         for (const other of Object.values(units)) {
             if (other.side === unit.side) continue;
+            if (other.category === 'carried') continue;   // оружие само не стреляет — стреляет владелец
             if (!_isGoodOrderShooter(other)) continue;
             if (hexDistance(other.hex, unit.hex) > other.range) continue;
             if (!checkLOS(other.hex, unit.hex, orchardInSeason)) continue;
@@ -2003,7 +2018,9 @@ export const Rules = {
         for (const uid of mg) {
             const u = units[uid];
             if (u.category !== 'infantry') continue;   // carried сами не подбирают
-            if (u.mf < 1) continue;                    // на Recover нужен 1 MF
+            // На Recover нужен 1 MF: свой MF + бонус лидера (если в группе есть лидер).
+            const leaderBonusAvailable = hasLeader(mg, units) ? u.leaderBonus : 0;
+            if (u.mf + leaderBonusAvailable < 1) continue;
             // Ищем в hex'e юнита unpossessed weapon, ещё не двигавшееся в этой MPh
             const weapon = Object.values(units).find(w =>
                 w.category === 'carried' &&
@@ -2065,7 +2082,9 @@ export const Rules = {
         if (!u.smokeExponent)   return false;   // нет SE — не может размещать
         if (u.smokeAttempted)   return false;   // уже пытался в этом MPh
         if (u.broken || u.pinned || u.wounded) return false;   // CX допускается — +1 DRM учтён в rollSmokePlacementAttempts
-        if (u.mf - _portageExcess(u, units, mg) < 1) return false;
+        // Доступный MF = свой MF + бонус лидера (если в группе есть лидер) − перегруз по оружию.
+        const leaderBonusAvailable = (mg !== null && hasLeader(mg, units)) ? u.leaderBonus : 0;
+        if (u.mf + leaderBonusAvailable - _portageExcess(u, units, mg) < 1) return false;
         return true;
     },
 
@@ -2074,20 +2093,24 @@ export const Rules = {
         return mg.some(id => this.checkPlaceSmokeCapability(id, units, mg));   // хотя бы один способен → показываем кнопку
     },
 
-    // Роллит dr для попытки размещения дыма каждым юнитом из mg.
-    // Возвращает { [id]: { success, mfEnded } }. State-мутации делает engine.
+    // Роллит dr для попытки размещения дыма юнитами из mg по очереди — до первого успеха.
+    // Возвращает { [id]: { success, mfEnded, rawDr, drmDr, smokeExponent, cx } } только для тех, кто бросал.
+    // State-мутации делает engine.
     rollSmokePlacementAttempts(units, unitIds, mfCost = 1) {
         const results = {};
         for (const id of unitIds) {
             const u = units[id];
             if (!this.checkPlaceSmokeCapability(id, units, unitIds)) continue;
-            if (u.mf - _portageExcess(u, units, unitIds) < mfCost) continue;
+            const leaderBonusAvailable = hasLeader(unitIds, units) ? u.leaderBonus : 0;
+            if (u.mf + leaderBonusAvailable - _portageExcess(u, units, unitIds) < mfCost) continue;
 
             const rawDr = _rollD6_();
             const drmDr = u.exhausted ? rawDr + 1 : rawDr;
             const success = drmDr <= u.smokeExponent;
             console.log(`[smoke] ${id}: dr=${rawDr}${u.exhausted ? '+1 CX' : ''}=${drmDr} vs SE=${u.smokeExponent} → ${success ? 'placed' : 'failed'}`);
-            results[id] = { success, mfEnded: rawDr === 6 };
+            results[id] = { success, mfEnded: rawDr === 6, rawDr, drmDr, smokeExponent: u.smokeExponent, cx: u.exhausted };
+            // Дым поставлен — второй в этот гекс ставить нельзя: остальные юниты не бросают и MF не тратят.
+            if (success) break;
         }
         return results;
     },
@@ -2108,6 +2131,8 @@ export const Rules = {
     check_separate_attack:   _check_separate_attack,
     check_shots_exceed_mf:   _check_shots_exceed_mf,
     mustRout,
+    SMOKE_LEVEL,
+    smokeLevelInHex,
     buildKEUList,
     checkHindrance,
     checkLOS,
@@ -2166,7 +2191,9 @@ export const Rules = {
         for (const id of ctx.movementGroup) {
             const u = ctx.units[id];
             if (!u.assaultMovement) continue;
-            if (u.hasStartedMoving) {
+            // Юнит на AM уже сделал свой единственный шаг: после шага с AM arrangeMovement ставит ему movementCompleted.
+            // Трата MF на дым шагом не считается — дым movementCompleted не ставит.
+            if (u.movementCompleted) {
                 console.log(`[move] Assault Move: ${id} уже начал движение — нельзя`);
                 gameLog(`Move rejected: unit #${id} ${u.type} on Assault Move already moved`);
                 return null;
