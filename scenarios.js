@@ -95,6 +95,7 @@ export const scenarios = {
     cardVisuals: A_CARDVISUALS,
     units:       [],   // пусто — наполняется через setup-фазу
     disableSmoke: ['am_536'],   // templateId, у которых smoke отключён в этом сценарии
+    selfRallyNations: ['soviet'],   // в этом сценарии отряды этих наций могут self rally
     // Сценарий 28 августа — orchard в сезоне (апрель-октябрь), блокирует LoS между разной elevation.
     setup: {
       whoSetsUpFirst: 'defender',

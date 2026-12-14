@@ -124,6 +124,11 @@ const RULES = [
         name: 'Load'
     },
     {
+        // Отладка: мгновенная расстановка на конец сетапа.
+        requiresAny: [{ leftClick: c => c.button !== 2, clickedBtn: c => c.buttonLabel === 'DebugSetup' }],
+        name: 'DebugSetup'
+    },
+    {
         requiresAny: [
             { isButton: ctx => ctx.buttonLabel === 'DoubleTime' }
         ],
@@ -338,11 +343,17 @@ const RULES = [
             phaseIsRout:     ()  => PhaseManager.getPhase() === 'rout',
             leftClick:       ctx => ctx.button !== 2,
             hasUnit:         ctx => ctx.unitId !== undefined,
-            clickedMustRout: ctx => State.units[ctx.unitId].mustRout === true,
+            // Обязан раутиться или может раутиться добровольно (сломан и под DM).
+            clickedRouter:   ctx => {
+                const u = State.units[ctx.unitId];
+                return u.mustRout === true || u.canRoutVoluntarily === true
+                    || (u.routComputed === true && u.mf < 6);   // отложенный по ESC, можно продолжить
+            },
             noActiveRouter:  ()  => State.routingUnit === null,   // нельзя переключаться пока текущий не EndRout
             attackerFirst:   ctx => {                             // ASL 3.6: attacker-mustRout юниты рутятся первыми
                 if (State.units[ctx.unitId].side === 'attacker') return true;
-                return !Object.values(State.units).some(u => u.side === 'attacker' && u.mustRout);
+                return !Object.values(State.units).some(u => u.side === 'attacker' && (u.mustRout || u.canRoutVoluntarily)
+                    && !(u.routComputed === true && u.mf < 6));   // отложенные не задерживают защитника
             },
         }],
         name: 'SelectRouter'
@@ -390,6 +401,11 @@ const RULES = [
             clickedEndRoutButton: ctx => ctx.buttonLabel === 'EndRout',
         }],
         name: 'EndRout'
+    },
+    {
+        // RtPh: отказ от добровольного раута текущей стороны.
+        requiresAny: [{ leftClick: c => c.button !== 2, clickedBtn: c => c.buttonLabel === 'SkipVoluntaryRout' }],
+        name: 'SkipVoluntaryRout'
     },
     // RtPh: клик по кнопке LowCrawl → arm mode, следующий RoutMove работает по LC правилам.
     {
@@ -668,6 +684,8 @@ const RULES = [
 // Правила для клавиатуры
 const KEY_RULES = [
   { match: ({ key }) => key === 'Escape', name: 'DESELECT_ALL' },
+  // Пробел = кнопка NEXT PHASE: только пока кнопка на экране; удержание клавиши не считается.
+  { match: ({ key, repeat }) => key === ' ' && !repeat && UIState.buttons.NextPhase !== undefined, name: 'NextPhase' },
 ];
 
 export function interpretEvent(e) {
@@ -740,8 +758,9 @@ export function interpretHover(hex) {
 }
 
 export function interpretKeyEvent(e) {
-    const ctx = { key: e.key };
+    const ctx = { key: e.key, repeat: e.repeat };
     const rule = KEY_RULES.find(r => r.match(ctx));
     if (!rule) return;
+    if (rule.name === 'NextPhase') UIState.pressButton('NextPhase');
     Engine.execute({ name: rule.name, ctx });
 }

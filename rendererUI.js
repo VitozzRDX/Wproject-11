@@ -10,10 +10,14 @@ const losLines = [];
 const rallyBottomPlankLines = [];           // красные линии от нижней планки Rally к юнитам
 let rallyBottomPlankLinePoints = [];        // центры юнитов (мировые координаты), к которым ведут линии
 let rallyBottomPlankCenter = null;          // центр нижней планки Rally в координатах экрана
+let shelterChoiceNodes = [];    // линии и надписи выбора укрытия
+let shelterLinesAnim = null;    // анимация пролёта линий
 // Отображаемые тексты кнопок по их label-ключу. Используется в drawButton как источник
 // текста по умолчанию (можно переопределить через def.text).
 const BUTTON_TEXT = {
     NextPhase:       'NEXT PHASE',
+    EndRout:         'End Rout',
+    LowCrawl:        'Low Crawl',
     RollAmbush:      'Roll Ambush',
     StartCC:         'Roll Close Combat !',
     Confirm:         'Confirm',
@@ -56,8 +60,9 @@ const RALLY_PLANKS = {
     unitRallyChooseDefender: { bottomCenter: true, text: 'Defender choose Unit to Unit-Rally' },
     transferChooseAttacker: { bottomCenter: true, text: 'Attacker choose Weapon to transfer' },
     transferChooseDefender: { bottomCenter: true, text: 'Defender choose Weapon to transfer' },
-    routChooseAttacker: { bottomCenter: true, text: 'Choose Attacker Units to Rout' },
-    routChooseDefender: { bottomCenter: true, text: 'Choose Defender Units to Rout' },
+    routChooseShelter: { bottomCenter: true, text: 'Choose shelter for this unit' },
+    routChooseAttacker: { bottomCenter: true, width: 420, text: 'Choose Attacker units that\nMust Rout (red line) and Voluntary Rout (blue line)' },
+    routChooseDefender: { bottomCenter: true, width: 420, text: 'Choose Defender units that\nMust Rout (red line) and Voluntary Rout (blue line)' },
     rallyEnded:       { y: 350, text: 'Rally Phase is ended. Press NEXT PHASE', white: true },
 };
 
@@ -124,10 +129,96 @@ function _makeDie(x, y, size, fill, value, pipColor) {
     return g;
 }
 
+// Стрелка «›» для панели целей: шеврон по центру зазора gapW, по вертикали — по центру иконки.
+function _drawTransitionChevron(gapX, iconY, gapW) {
+    const cx = gapX + gapW / 2;                 // центр зазора по горизонтали
+    const cy = iconY + UNIT_IMAGE_SIZE / 2;     // центр иконки по вертикали
+    const halfW = 4;                            // полуширина шеврона
+    const halfH = 7;                            // полувысота шеврона
+    return new Konva.Line({
+        points: [cx - halfW, cy - halfH, cx + halfW, cy, cx - halfW, cy + halfH],
+        stroke: '#e0e0e0', strokeWidth: 2,
+        lineCap: 'round', lineJoin: 'round',
+        listening: false,
+    });
+}
+
 export const RendererUI = {
     // Очищает residualFP-счётчики и LoS-линии на worldFxLayer + все .img-* на uiLayer.
     // Кнопки не трогаем — ими управляет UIState через add/remove.
+    // Выбор укрытия: планка + пролёт линий + надписи. Пустой список — только убрать всё.
+    drawShelterChoice(hexes) {
+        RendererUI.removeShelterChoice();
+        if (hexes.length === 0) return;
+        RendererUI.drawRallyPlank('routChooseShelter');
+        const worldPoints = hexes.map(hex => hexToPixel(hex.col, hex.row));
+        RendererUI.flyShelterLines(worldPoints);
+        RendererUI.drawShelterLabels(worldPoints);
+    },
+
+    // Красные линии: один пролёт от планки в гексы. Линии в uiLayer — стартуют от планки (экран).
+    flyShelterLines(worldPoints) {
+        const lines = worldPoints.map(() => new Konva.Line({ stroke: 'red', strokeWidth: 1, listening: false }));
+        lines.forEach(line => uiLayer.add(line));
+        shelterChoiceNodes.push(...lines);
+
+        const FLIGHT_MS = 400;    // длительность пролёта
+        const STOP_RADIUS = R * 0.87;   // круг, вписанный в гекс: линия гаснет на его краю
+        shelterLinesAnim = new Konva.Animation(frame => {
+            const progress = Math.min(1, frame.time / FLIGHT_MS);
+            const head = Math.min(1, progress * 2);        // первая половина: голова идёт от планки к гексу
+            const tail = Math.max(0, progress * 2 - 1);    // вторая половина: хвост уходит в гекс
+            const fromX = rallyBottomPlankCenter.x;
+            const fromY = rallyBottomPlankCenter.y - 18;   // верхний край планки
+            lines.forEach((line, i) => {
+                const centerX = worldPoints[i].x - uiLayer.x();   // мировая точка гекса → экранная
+                const centerY = worldPoints[i].y - uiLayer.y();
+                // Конец пути — не центр, а край круга: укорачиваем отрезок на STOP_RADIUS.
+                const length = Math.hypot(centerX - fromX, centerY - fromY);
+                const part = Math.max(0, (length - STOP_RADIUS) / length);
+                const toX = fromX + (centerX - fromX) * part;
+                const toY = fromY + (centerY - fromY) * part;
+                line.points([
+                    fromX + (toX - fromX) * tail, fromY + (toY - fromY) * tail,
+                    fromX + (toX - fromX) * head, fromY + (toY - fromY) * head,
+                ]);
+                line.visible(progress < 1);
+            });
+            if (progress === 1) shelterLinesAnim.stop();   // пролёт закончен
+        }, uiLayer);
+        shelterLinesAnim.start();
+    },
+
+    // Белые надписи «shelter» в центрах гексов. worldFxLayer — выше юнитов и двигается вместе с картой.
+    drawShelterLabels(worldPoints) {
+        for (const point of worldPoints) {
+            const label = new Konva.Text({
+                x: point.x, y: point.y,
+                text: 'shelter', fill: 'white', fontSize: 11, fontStyle: 'bold',
+                shadowColor: 'black', shadowBlur: 2, shadowOffsetX: 1, shadowOffsetY: 1, shadowOpacity: 1,   // тень вместо обводки
+                width: 60, offsetX: 30, offsetY: 7, align: 'center', listening: false,
+            });
+            worldFxLayer.add(label);
+            shelterChoiceNodes.push(label);
+        }
+        worldFxLayer.batchDraw();
+    },
+
+    // Убирает всё, что показал drawShelterChoice.
+    removeShelterChoice() {
+        if (shelterLinesAnim !== null) {
+            shelterLinesAnim.stop();
+            shelterLinesAnim = null;
+        }
+        if (shelterChoiceNodes.length === 0) return;   // ничего не показывали
+        shelterChoiceNodes.forEach(n => n.destroy());
+        shelterChoiceNodes = [];
+        RendererUI.removeRallyPlank('routChooseShelter');   // заодно перерисует uiLayer
+        worldFxLayer.batchDraw();
+    },
+
     clearAll() {
+        RendererUI.removeShelterChoice();
         for (const [, node] of residualNodes) node.destroy();
         residualNodes.clear();
         losLines.forEach(l => l.destroy());
@@ -213,6 +304,8 @@ export const RendererUI = {
             if (action === 'clearSmoke')     RendererUI.removeSmoke(data.hex);
             if (action === 'setRoutLegalHexes') RendererUI.drawRoutLegalHexes(data.hexes);
             if (action === 'setRoutShelters')   RendererUI.drawRoutShelters(data.hexes);
+            if (action === 'setShelterChoice')  RendererUI.drawShelterChoice(data.hexes);
+            if (action === 'pressButton')       RendererUI.pressButton(data.label);
             if (action === 'setRoutPathHexes')  RendererUI.drawRoutPathHexes(data.hexes);
             if (action === 'setCCHexes')        RendererUI.drawCCHexes(data.hexes);
             if (action === 'showCCPanel')       RendererUI.drawCCPanel(data.units);
@@ -684,7 +777,7 @@ export const RendererUI = {
         const PANEL_RIGHT_MARGIN = 51;
         const PAD_X              = 10;
         const PAD_Y              = 8;
-        const GAP_X              = 6;    // зазор между before- и after-иконками
+        const GAP_X              = 20;   // зазор before/after — в нём стрелка «›»
         const GAP_Y              = 4;    // зазор между строками
 
         const w = PAD_X * 2 + UNIT_IMAGE_SIZE * 2 + GAP_X;
@@ -717,6 +810,12 @@ export const RendererUI = {
                 targetPanelNodes.push(beforeNode);
             }
             const afterX = px + PAD_X + UNIT_IMAGE_SIZE + GAP_X;
+            // Стрелка «›» между before и after — переход состояния.
+            if (t.beforeImage && t.after) {
+                const arrow = _drawTransitionChevron(afterX - GAP_X, iy, GAP_X);
+                uiLayer.add(arrow);
+                targetPanelNodes.push(arrow);
+            }
             if (t.after && t.after.image) {
                 const afterNode = new Konva.Image({
                     x: afterX, y: iy,
@@ -986,8 +1085,9 @@ export const RendererUI = {
     // Планка на месте двух кнопок подфазы Rally (x=10…300, высота 36 — как у кнопок).
     // Чёрный фон с прозрачностью (как у Ambush-планки), белый текст по центру в две строки.
     drawRallyPlank(key) {
-        const { y, text, bottomCenter, white } = RALLY_PLANKS[key];
-        const W = bottomCenter ? 330 : 290, H = 36;      // нижние планки шире — слева значок
+        const { y, text, bottomCenter, white, width } = RALLY_PLANKS[key];
+        const defaultBottomW = width !== undefined ? width : 330;   // у планки может быть своя ширина (длинный текст)
+        const W = bottomCenter ? defaultBottomW : 290, H = 36;      // нижние планки шире — слева значок
         const px = bottomCenter ? (window.innerWidth - W) / 2 : 10;       // по центру экрана или у левого края
         const py = bottomCenter ? window.innerHeight - H - 70 : y;        // внизу с отступом 70 px или фиксированный y
         if (bottomCenter) rallyBottomPlankCenter = { x: px + W / 2, y: py + H / 2 };   // запоминаем для линий
@@ -1067,9 +1167,11 @@ export const RendererUI = {
         //    а drawRallyBottomPlankLines кладёт в rallyBottomPlankLinePoints перед вызовом этого метода.
         //    По одной красной линии толщиной 1, как у LoS; listening:false — клики проходят сквозь линию.
         for (const p of rallyBottomPlankLinePoints) {
+            // Цвет из точки (например синий для can rout), иначе красный по умолчанию.
+            const color = p.color !== undefined ? p.color : 'red';
             const line = new Konva.Line({
                 points: [fromX, fromY, p.x, p.y],
-                stroke: 'red', strokeWidth: 1, listening: false,
+                stroke: color, strokeWidth: 1, listening: false,
             });
             worldFxLayer.add(line);
             rallyBottomPlankLines.push(line);   // запоминаем, чтобы стереть при следующем вызове
@@ -1189,6 +1291,7 @@ export const RendererUI = {
                 listening: false,
             });
             worldFxLayer.add(circle);
+            losLines.push(circle);   // точка блока LoS стирается вместе с LoS-линиями (clearLOS / clearAll)
         });
         worldFxLayer.batchDraw();
     },
@@ -1213,18 +1316,22 @@ export const RendererUI = {
         });
         group.add(rect, txt);
 
-        // Анимация нажатия: сжатие на 4% + сдвиг вниз.
-        group.on('mousedown', () => {
-            group.to({ scaleX: 0.96, scaleY: 0.96, offsetY: 2, duration: 0.06 });
-        });
-        const _release = () => {
-            group.to({ scaleX: 1, scaleY: 1, offsetY: 0, duration: 0.1 });
-        };
-        group.on('mouseup', _release);
-        group.on('mouseleave', _release);   // если курсор ушёл с зажатой кнопкой
+        group.on('mousedown', () => RendererUI.pressButton(label));
 
         uiLayer.add(group);
         uiLayer.batchDraw();
+    },
+
+    // Анимация нажатия кнопки (мышь и пробел): вдавить на 4% со сдвигом вниз и отпустить.
+    pressButton(label) {
+        const group = uiLayer.findOne(`.btn-${label}`);
+        if (!group) return;
+        group.to({
+            scaleX: 0.96, scaleY: 0.96, offsetY: 2, duration: 0.06,
+            onFinish: () => {
+                if (group.getLayer()) group.to({ scaleX: 1, scaleY: 1, offsetY: 0, duration: 0.1 });
+            },
+        });
     },
 
     removeButton(label) {

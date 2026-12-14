@@ -12,6 +12,7 @@ import { recalculateHex, recalculateHexInstant } from './positioning.js';
 import { save, load, hasSave } from './saveLoad.js';
 import { initSetupSide, applyDiceRoll, placeFromPool, returnToPool, instantUnitMoveFromHexToHex, refreshSetupPanel } from './setupPhase.js';
 import { gameLog } from './gameLog.js';
+import { buildDebugSetupSnapshot } from './debugSetup.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -74,6 +75,19 @@ const handlers = {
 
     Save: () => save(),
     Load: async () => { await load(); },
+    // Отладка: расстановка на конец сетапа. Снимок временно подкладывается
+    // под ключ сейва, грузится обычным load(), затем прежний сейв возвращается.
+    DebugSetup: async () => {
+        const KEY = 'wproject11.save';
+        const previousSave = localStorage.getItem(KEY);
+        localStorage.setItem(KEY, JSON.stringify(buildDebugSetupSnapshot()));
+        await load();
+        if (previousSave !== null) {
+            localStorage.setItem(KEY, previousSave);
+        } else {
+            localStorage.removeItem(KEY);
+        }
+    },
 
     RollDice: () => {
         // MVP: простой d6.
@@ -195,6 +209,11 @@ const handlers = {
         _executeMove(State.pendingMove.targetHex, 'dirtRoad');
     },
     DESELECT_ALL: () => {
+        // RtPh: ESC снимает выбор раутящегося юнита.
+        if (PhaseManager.getPhase() === 'rout' && State.routingUnit !== null) {
+            _deselectRouter();
+            return;
+        }
         // если ждём выбор Woods-Road — отменяем, но MG не сбрасываем
         if (State.pendingMove) {
             gameLog('ESC — Woods/Road choice cancelled');
@@ -369,12 +388,14 @@ const handlers = {
 
         // Уже считали для этого юнита в этом RtPh — просто перерисовать по кэшу.
         if (u.routComputed) {
+            UIState.addButton('EndRout',  { x: 20, y: 100, label: 'EndRout' });
             _redrawRoutOverlay(u);
             return;
         }
 
         // Первый выбор — считаем всё с нуля.
         State.setUnit(uid, 'mf', 6);
+        if (u.canRoutVoluntarily) gameLog(`Rout: ${uid} routs voluntarily (broken, under DM)`);   // лог добровольного раута
 
         // Раут: юнит бросает каждое оружие тяжелее своей грузоподъёмности, остальное уносит с собой.
         _dropOverweightWeaponsForRout(u);
@@ -382,19 +403,41 @@ const handlers = {
         // 1. KEU-список (merge со стартовым — при первом клике не должен прирасти).
         const keuIDs = _updateKEUList(u, u.keuIDsList);
         State.setUnit(uid, 'keuIDsList', keuIDs);
-        const keuUnits = keuIDs.map(id => State.units[id]);
+        const keuUnits = _keuUnitsOf(keuIDs);
 
         // 2. Карта MF-цен от юнита до каждого достижимого легального хекса в бюджете 6.
         const hexToHexesCostsMap = Rules.calc_hex_to_every_hex_dist_map(u.hex, keuUnits, 6);
 
         // 3. Nearest-by-MF shelter'ы (пустой массив если ни один не достижим).
-        let shelters = Rules.pickNearestShelters(hexToHexesCostsMap, uid, State.units);   // обычный nearest — как было
+        const { nearest: nearestShelters, further } = Rules.selectShelters(hexToHexesCostsMap, uid, State.units, u.hex, keuUnits);
+        const shelters = [...nearestShelters, ...further];
 
-        const nearestKEUDist = Math.min(...keuUnits.map(k => hexDistance(u.hex, k.hex)));  // расстояние до ближайшего KEU (в гексах)
-
-        if (shelters.length && !shelters.some(s => hexDistance(u.hex, s) > nearestKEUDist)) {   // если ни один nearest не дальше чем KEU
-            const further = Rules.pickNearestShelters(hexToHexesCostsMap, uid, State.units, u.hex, nearestKEUDist);   // ищем следующий MF-tier строго дальше KEU
-            shelters = [...shelters, ...further];   // добавляем к nearest
+        // Лог: откуда взялись укрытия — KEU, цены в MF и какой уровень.
+        const shelterText = list => list
+            .map(s => `${hexLabel(s.col, s.row)} (${hexToHexesCostsMap.get(`${s.col},${s.row}`)} MF, ${hexDistance(u.hex, s)} hex)`)
+            .join(', ');
+        const keuText = keuUnits.map(k => `#${k.id} at ${hexLabel(k.hex.col, k.hex.row)} (${hexDistance(u.hex, k.hex)} hex)`).join(', ');
+        gameLog(`Rout: #${uid} (${hexLabel(u.hex.col, u.hex.row)}) KEU in LoS: ${keuText.length > 0 ? keuText : 'none'}`);
+        if (nearestShelters.length === 0) {
+            gameLog(`    no woods/building reachable within 6 MF (path may not shorten range to KEU) — free rout`);
+        } else {
+            const nearestCost = hexToHexesCostsMap.get(`${nearestShelters[0].col},${nearestShelters[0].row}`);
+            gameLog(`    nearest shelters (cheapest, ${nearestCost} MF):`);
+            // По строке на укрытие: можно ли проигнорировать и из-за какого врага.
+            for (const s of nearestShelters) {
+                const keu = Rules.findKeuNotFarther(s, u.hex, keuUnits);
+                const verdict = keu !== undefined
+                    ? `may be ignored — not farther from #${keu.id} than the start hex (${hexDistance(u.hex, keu.hex)} → ${hexDistance(s, keu.hex)} hex)`
+                    : `cannot be ignored — farther from every KEU than the start hex`;
+                gameLog(`    ${hexLabel(s.col, s.row)}: ${verdict}`);
+            }
+            if (further.length > 0) {
+                gameLog(`    all nearest shelters may be ignored — added: ${shelterText(further)}`);
+            } else {
+                const someCannotBeIgnored = nearestShelters.some(s => Rules.findKeuNotFarther(s, u.hex, keuUnits) === undefined);
+                const reason = someCannotBeIgnored ? 'at least one nearest shelter cannot be ignored' : 'no other shelter within 6 MF';
+                gameLog(`    no next tier: ${reason}`);
+            }
         }
 
         // Кэшируем на юните.
@@ -406,7 +449,6 @@ const handlers = {
         console.log(`[RtPh] selected ${uid}, MF=6, KEU=[${keuIDs.join(',')}], shelters=${shelters.length}`);
 
         UIState.addButton('EndRout',  { x: 20, y: 100, label: 'EndRout' });    // единственный способ завершить рут
-        UIState.addButton('LowCrawl', { x: 20, y: 140, label: 'LowCrawl' });   // доступна пока не сделан обычный ход
         _redrawRoutOverlay(State.units[uid]);
     },
 
@@ -417,7 +459,7 @@ const handlers = {
         const clickedHex = pixelToHex(ctx.pos.x, ctx.pos.y);
         if (!(unit.shelterHexes || []).some(s => isSameHex(s, clickedHex))) return;
 
-        const keuUnits = unit.keuIDsList.map(id => State.units[id]);
+        const keuUnits = _keuUnitsOf(unit.keuIDsList);
         _buildCorridor(unit, clickedHex, keuUnits, unit.mf, unit.hexToHexesCostsMap);
 
         console.log(`[RtPh] ${unit.id} chose shelter (${clickedHex.col},${clickedHex.row}), corridor=${unit.routPathHexes.size}`);
@@ -436,14 +478,21 @@ const handlers = {
         const isWoodsRoad = Rules._hasWoodsRoad(targetHex);
         if (unit.mf < Rules.checkCost(targetHex, unit.hex, isWoodsRoad ? 'forest' : null)) return;
 
+        await _endSuspendedRouts(unit.id);   // шагнул другой юнит: отложенные закончили раут
         _applyRoutMove(unit, targetHex, isWoodsRoad);
+        gameLog(`Rout: #${unit.id} → ${hexLabel(targetHex.col, targetHex.row)} (MF left ${unit.mf})`);
         _updateRoutKEU(unit);
 
-        if (!unit.usedLowCrawl && _isOpenGround(unit.hex)) {
+        if (unit.usedLowCrawl) {
+            gameLog(`    no Interdiction: Low Crawl`);
+        } else if (!_isOpenGround(unit.hex)) {
+            gameLog(`    no Interdiction: not Open Ground`);
+        } else {
             if (await _handleInterdiction(unit)) return;
         }
 
         if (_checkReachedShelter(unit, targetHex)) return;
+        if (unit.mf === 0) { await handlers.EndRout(); return; }   // все MF потрачены
 
         _recomputeCorridor(unit);
         _redrawRoutOverlay(unit);
@@ -480,6 +529,19 @@ const handlers = {
         State.pendingLowCrawl = true;
         UIState.removeButton('LowCrawl');
         console.log('[LowCrawl] armed — click a destination hex (1 hex, all MF, no interdiction)');
+    },
+
+    // RtPh: отказ стороны от добровольного раута — снимаем canRoutVoluntarily у её юнитов.
+    // Сторона — та, что сейчас на планке: attacker, пока у него есть кандидаты, иначе defender.
+    SkipVoluntaryRout: () => {
+        const voluntary = Object.values(State.units).filter(u => u.canRoutVoluntarily === true);
+        const side = voluntary.some(u => u.side === 'attacker') ? 'attacker' : 'defender';
+        for (const u of voluntary) {
+            if (u.side !== side) continue;
+            State.setUnit(u.id, 'canRoutVoluntarily', false);
+        }
+        gameLog(`Rout: ${side} skips voluntary rout`);
+        _refreshRoutChoose();   // планка перейдёт к следующей стороне (или скроется)
     },
 
     EndRout: async () => {
@@ -916,6 +978,7 @@ const handlers = {
 
         if (pass) {
             State.setUnit(u.id, 'broken', false);
+            _refreshMovementBudget(u);   // остаток MF после раута не переносится в MPh
             if (u.desperationMorale) gameLog(`    #${u.id} ${u.type}: DM removed`);
             if (u.desperationMorale) State.setUnit(u.id, 'desperationMorale', false);
         } else if (originalTwelve) {
@@ -940,6 +1003,7 @@ const handlers = {
 
         if (pass) {
             State.setUnit(u.id, 'broken', false);
+            _refreshMovementBudget(u);   // остаток MF после раута не переносится в MPh
             if (u.desperationMorale) gameLog(`    #${u.id} ${u.type}: DM removed`);
             if (u.desperationMorale) State.setUnit(u.id, 'desperationMorale', false);
         } else if (originalTwelve) {
@@ -989,6 +1053,11 @@ const handlers = {
         if (u.category === 'carried' && u.possessorId) { uid = u.possessorId; u = State.units[uid]; }
         if (u.category !== 'infantry') return;   // только Infantry
         if (u.broken || u.pinned) return;         // только Good Order unpinned
+        // Юнит уже сделал Advance в этой фазе — второй раз нельзя.
+        if (u.advMoved) {
+            gameLog(`Advance: ${uid} already advanced this phase`);
+            return;
+        }
 
         // Toggle
         if (State.advanceSelected === uid) {
@@ -1037,6 +1106,7 @@ const handlers = {
             }
         });
         State.setUnit(uid, 'selectedForAdvance', false);
+        State.setUnit(uid, 'advMoved', true);   // Advance в этой фазе сделан + полоска moved
         State.advanceSelected = null;
         console.log(`[APh] ${uid} advanced to (${targetHex.col},${targetHex.row})`);
         // Лог: юнит сделал Advance в гекс
@@ -1057,6 +1127,7 @@ const handlers = {
         // Начало MPh (A8.2): CX снимается с attacker-юнитов, но переносим его в флаг-память,
         // чтобы в этой MPh заблокировать DT тем, кто был CX в прошлой MPh.
         if (p === 'movement') _applyMPhStartCXCleanup();
+        if (p === 'movement') _resetPathsForNewMPh();   // путь считается заново: дор. бонус — только за эту MPh
 
         // Конец RPh: полный cleanup — recovery + transfer state, все кнопки RPh, action-флаги юнитов.
         if (prevPhase === 'rally') {
@@ -1152,6 +1223,12 @@ const handlers = {
             State.original_group = [];
             State.splitted_group = [];
             State.mfspent = false;
+            // Кнопки MG — тоже убрать (как при Escape), иначе висят в следующей фазе.
+            UIState.removeButton('DoubleTime');
+            UIState.removeButton('AssaultMovement');
+            UIState.removeButton('PlaceSmoke');
+            UIState.removeButton('Drop');
+            UIState.removeButton('Recover');
             _refreshGroupPanel();   // MG очищена при смене фазы — панель должна скрыться
             UIState.hideTargetPanel();   // target-панель (если осталась от огня в MPh) — скрыть
         }
@@ -1257,29 +1334,30 @@ const handlers = {
                 if (u.category !== 'infantry') continue;
                 if (u.side !== 'attacker') continue;
                 if (u.broken) continue;
-                let mf = u.baseMF;
-                if (u.wounded && u.type === 'leader') mf = Math.min(mf, 3);
-                State.setUnit(u.id, 'mf', mf);
-
-                        // Пополнить лидер-бонус и дорожный бонус из шаблона — новый ход = свежий budget.
-                const tpl = TEMPLATES[u.templateId];
-                if (tpl) {
-                    State.setUnit(u.id, 'leaderBonus', tpl.leaderBonus || 0);
-                    State.setUnit(u.id, 'roadBonus',   tpl.roadBonus   || 0);
-                }
-                if (u.usedWoodsRoad) State.setUnit(u.id, 'usedWoodsRoad', false);
-
+                _refreshMovementBudget(u);   // MF + бонусы лидера/дороги
             }
             console.log('[APh] MF reset for attacker Good Order infantry');
         }
 
         if (p === 'rout') {
             for (const u of Object.values(State.units)) {
-                if (Rules.mustRout(u, State.units, State.orchardInSeason)) {
+                const cause = Rules.mustRoutCause(u, State.units, State.orchardInSeason);
+                if (cause !== null) {
                     State.setUnit(u.id, 'mustRout', true);
                     const keu = Rules.buildKEUList(u, State.units, State.orchardInSeason);
                     State.setUnit(u.id, 'keuIDsList', keu.map(k => k.id));
                     console.log(`[RtPh] ${u.id} must rout, KEU=[${keu.map(k => k.id).join(',')}]`);
+                    // Лог: кто обязан раутиться и почему.
+                    const why = cause.kind === 'adjacent'
+                        ? `adjacent to unbroken enemy #${cause.enemyId}`
+                        : `in Open Ground, in normal range and LoS of Good Order #${cause.enemyId}`;
+                    gameLog(`Rout: #${u.id} ${u.type} (${u.hex.col}-${u.hex.row}) MUST rout — ${why}`);
+                } else if (u.category === 'infantry' && u.broken && u.desperationMorale) {
+                    // 3.6 Voluntary Rout: сломан и под DM, но не обязан — может раутиться по желанию.
+                    State.setUnit(u.id, 'canRoutVoluntarily', true);
+                    gameLog(`Rout: #${u.id} ${u.type} (${u.hex.col}-${u.hex.row}) may rout voluntarily — broken, under DM, no mandatory cause`);
+                } else if (u.category === 'infantry' && u.broken) {
+                    gameLog(`Rout: #${u.id} ${u.type} (${u.hex.col}-${u.hex.row}) cannot rout — broken but not under DM`);
                 }
             }
             _refreshRoutChoose();   // вход в RtPh — планка «Choose Attacker Units to Rout» + линии
@@ -1287,6 +1365,7 @@ const handlers = {
 
         // Выход из RtPh: снять все rout-поля + overlay.
         if (prevPhase === 'rout') {
+            await _endSuspendedRouts(null);       // все начатые и не законченные рауты
             await _eliminateMustRoutFailures();   // кто не выполнил mustRout — KIA
             for (const u of Object.values(State.units)) {
                 if (u.mustRout)              State.setUnit(u.id, 'mustRout', false);
@@ -1299,6 +1378,7 @@ const handlers = {
                 if (u.routComputed)          State.setUnit(u.id, 'routComputed', false);
                 if (u.inRouting)             State.setUnit(u.id, 'inRouting', false);
                 if (u.usedLowCrawl)          State.setUnit(u.id, 'usedLowCrawl', false);
+                if (u.canRoutVoluntarily)    State.setUnit(u.id, 'canRoutVoluntarily', false);
                 if (u.escortingRouter)       State.setUnit(u.id, 'escortingRouter', null);
             }
             State.routingUnit = null;
@@ -1309,9 +1389,11 @@ const handlers = {
             State.pendingLowCrawl = false;
             UIState.setRoutLegalHexes([]);
             UIState.setRoutShelters([]);
+            UIState.setShelterChoice([]);
             UIState.setRoutPathHexes([]);
             UIState.removeButton('EndRout');
             UIState.removeButton('LowCrawl');
+            UIState.removeButton('SkipVoluntaryRout');
             console.log('[RtPh end] cleared all rout state');
         }
 
@@ -1320,6 +1402,7 @@ const handlers = {
             for (const u of Object.values(State.units)) {
                 if (u.selectedForAdvance) State.setUnit(u.id, 'selectedForAdvance', false);
                 if (u.assaultMovement)    State.setUnit(u.id, 'assaultMovement', false);
+                if (u.advMoved)           State.setUnit(u.id, 'advMoved', false);   // сброс отметки и полоски
             }
             State.advanceSelected = null;
         }
@@ -1683,6 +1766,17 @@ function _ownUnitsInHex(hex, side, categories) {
     );
 }
 
+// Начало MPh: путь каждого юнита начинается заново — с текущего гекса.
+// Дорожный бонус требует, чтобы ВСЯ MPh шла по дороге (_all_path_is_road),
+// а старые записи прошлых ходов (бездорожье) иначе навсегда лишают бонуса.
+function _resetPathsForNewMPh() {
+    for (const u of Object.values(State.units)) {
+        if (u.category !== 'infantry') continue;
+        if (!u.hex) continue;   // юнит в пуле сетапа — гекса нет
+        State.setUnit(u.id, 'path', [{ hex: u.hex, isRoad: Rules._isRoadHex(u.hex) }]);
+    }
+}
+
 // Начало MPh (A8.2): CX снимается, но юнит, который был CX, не сможет DT в этой MPh —
 // запоминаем через флаг wasExhaustedLastTurn. Применяется только к стороне-атакующему
 // (это сторона, у которой наступает MPh).
@@ -1697,7 +1791,8 @@ function _applyMPhStartCXCleanup() {
 }
 
 function _isOpenGround(hex) {
-    return terrainAt(hex.col, hex.row).length === 0;
+    // Дорога, холм и гребень укрытия не дают — тоже Open Ground (как в mustRoutCause).
+    return terrainAt(hex.col, hex.row).every(t => ['crestLine', 'hill', 'dirtRoad', 'pavedRoad'].includes(t));
 }
 
 function _allCurrentSelected() {
@@ -2657,12 +2752,18 @@ function _findInterdictor(unit) {
 // (eliminated или pinned — ждём EndRout от игрока для pin, авто-завершаем для elim).
 async function _handleInterdiction(unit) {
     const interdictor = _findInterdictor(unit);
-    if (!interdictor) return false;
+    if (!interdictor) {
+        gameLog(`    no Interdiction: no eligible enemy in range and LoS`);
+        return false;
+    }
 
     await sleep(300);   // ждём завершения Konva-tween'а мува (0.3s) — иначе юнит "рвётся" при elim
 
     const escort = Object.values(State.units).find(u => u.escortingRouter === unit.id);
     console.log(`[Interdiction] ${unit.id} by ${interdictor.id}${escort ? ` (escorted by ${escort.id})` : ''}`);
+    // Лог: кто и по кому ведёт Interdiction (бросок допишет interdictionAttack).
+    const escortText = escort !== undefined ? `, escorted by #${escort.id}` : '';
+    gameLog(`Interdiction: #${unit.id} ${unit.type} entering ${hexLabel(unit.hex.col, unit.hex.row)}${escortText} — by #${interdictor.id} at ${hexLabel(_getShooterInfo(interdictor).hex.col, _getShooterInfo(interdictor).hex.row)}`);
     const outcome = Rules.interdictionAttack(unit, escort);
     if (outcome === 'ok') return false;
 
@@ -2674,9 +2775,8 @@ async function _handleInterdiction(unit) {
     }
     if (outcome === 'pinned') {
         State.setUnit(unit.id, 'pinned', true);
-        _clearCorridor(unit);
-        _clearRoutOverlay();
-        console.log(`[Interdiction] ${unit.id} pinned → rout stops, click EndRout`);
+        console.log(`[Interdiction] ${unit.id} pinned → rout ends`);
+        await handlers.EndRout();   // раут окончен: выбор снимается, повторно не выбрать
         return true;
     }
     if (outcome === 'reduced') _replace_unit(unit.id, unit.halfSquad, unit.id);   // squad → HS, раут продолжается
@@ -2687,7 +2787,7 @@ async function _handleInterdiction(unit) {
 // Легален ли клик как rout-move: adjacent + KEU-правило + (если коридор) в коридоре.
 function isLegalRoutStep(unit, targetHex) {
     if (!isAdjacent(unit.hex, targetHex)) return false;
-    const keuUnits = unit.keuIDsList.map(id => State.units[id]);
+    const keuUnits = _keuUnitsOf(unit.keuIDsList);
     if (!Rules.check_KEU_range_and_adjacency(unit.hex, targetHex, keuUnits)) return false;
     if (unit.routPathHexes && !unit.routPathHexes.has(`${targetHex.col},${targetHex.row}`)) return false;
     if (!Rules.checkOverstack(targetHex, [unit.id], State.units)) return false;   // в target-hex-е той же стороны: 3 squads / 4 leaders максимум
@@ -2780,22 +2880,30 @@ function _checkReachedShelter(unit, targetHex) {
     return false;
 }
 
+// Low Crawl доступен, когда есть куда ползти: укрытие выбрано (или укрытий нет — свободный раут),
+// и юнит ещё не двигался (все 6 MF на месте), не прижат и ещё не нажал Low Crawl.
+function _refreshLowCrawlButton(unit) {
+    const hasDestination = Boolean(unit.chosenShelter) || !unit.shelterHexes || unit.shelterHexes.length === 0;
+    const notMovedYet = unit.mf === 6 && !unit.pinned && !State.pendingLowCrawl;
+    if (hasDestination && notMovedYet) {
+        UIState.addButton('LowCrawl', { x: 20, y: 140, label: 'LowCrawl' });
+    } else {
+        UIState.removeButton('LowCrawl');
+    }
+}
+
 // Пересчитывает коридор от текущей позиции с текущим MF.
 // Держит старый chosenShelter если ещё достижим, иначе показывает новые nearest.
 function _recomputeCorridor(unit) {
-    const keuUnits = unit.keuIDsList.map(id => State.units[id]);
+    const keuUnits = _keuUnitsOf(unit.keuIDsList);
     const newCosts = Rules.calc_hex_to_every_hex_dist_map(unit.hex, keuUnits, unit.mf);
     State.setUnit(unit.id, 'hexToHexesCostsMap', newCosts);
 
     if (unit.chosenShelter && newCosts.has(`${unit.chosenShelter.col},${unit.chosenShelter.row}`)) {
         _buildCorridor(unit, unit.chosenShelter, keuUnits, unit.mf, newCosts);
     } else {
-        let newShelters = Rules.pickNearestShelters(newCosts, unit.id, State.units);   // обычный nearest — как было
-        const nearestKEUDist = Math.min(...keuUnits.map(k => hexDistance(unit.hex, k.hex)));   // расстояние до ближайшего KEU (в гексах)
-        if (newShelters.length && !newShelters.some(s => hexDistance(unit.hex, s) > nearestKEUDist)) {   // если ни один nearest не дальше чем KEU
-            const further = Rules.pickNearestShelters(newCosts, unit.id, State.units, unit.hex, nearestKEUDist);   // ищем следующий MF-tier строго дальше KEU
-            newShelters = [...newShelters, ...further];   // добавляем к nearest
-        }
+        const { nearest, further } = Rules.selectShelters(newCosts, unit.id, State.units, unit.hex, keuUnits);
+        const newShelters = [...nearest, ...further];
         State.setUnit(unit.id, 'shelterHexes', newShelters);
         _clearCorridor(unit);
         console.log(`[RtPh] ${unit.id} destination lost → ${newShelters.length ? `pick new (${newShelters.length})` : 'free-rout'}`);
@@ -2805,6 +2913,7 @@ function _recomputeCorridor(unit) {
 // Гасит все rout overlays (shelters/corridor/legal-adjacent).
 function _clearRoutOverlay() {
     UIState.setRoutShelters([]);
+    UIState.setShelterChoice([]);
     UIState.setRoutPathHexes([]);
     UIState.setRoutLegalHexes([]);
 }
@@ -2814,6 +2923,29 @@ function _clearRoutOverlay() {
 // По правилу список только растёт ("nor may it move towards such a unit after
 // leaving its LOS during that RtPh"). Возвращает merged id-list.
 // -----------------------------------------------------------------------------
+// Свежий запас движения юнита: baseMF (раненый лидер — не больше 3)
+// и бонусы лидера/дороги из шаблона. Вызывается при входе в APh (attacker Good Order)
+// и при успешном Rally — сломанный юнит пропускает APh-сброс и несёт остаток MF после раута.
+function _refreshMovementBudget(u) {
+    let mf = u.baseMF;
+    if (u.wounded && u.type === 'leader') mf = Math.min(mf, 3);
+    State.setUnit(u.id, 'mf', mf);
+    const tpl = TEMPLATES[u.templateId];
+    if (tpl) {
+        State.setUnit(u.id, 'leaderBonus', tpl.leaderBonus || 0);
+        State.setUnit(u.id, 'roadBonus',   tpl.roadBonus   || 0);
+    }
+    if (u.usedWoodsRoad) State.setUnit(u.id, 'usedWoodsRoad', false);
+}
+
+// KEU-юниты раутящегося юнита по его keuIDsList. Отсутствующих в State.units в данный момент пропускаем
+// (уничтожен в этой RtPh, например по End Rout) — сам список не меняем, id в нём остаётся.
+function _keuUnitsOf(keuIDs) {
+    return keuIDs
+        .map(id => State.units[id])
+        .filter(k => k !== undefined);
+}
+
 function _updateKEUList(unit, existingKEUIDs) {
     const merged = new Set(existingKEUIDs);
     for (const other of Object.values(State.units)) {
@@ -2834,24 +2966,28 @@ function _updateKEUList(unit, existingKEUIDs) {
 //   3. shelter'ов нет → free-rout mode, легальные adjacent (зелёные)
 // -----------------------------------------------------------------------------
 function _redrawRoutOverlay(unit) {
+    _refreshLowCrawlButton(unit);
     if (unit.mf === 0) {   // ничего двинуть нельзя — гасим все hex-подсветки
         _clearRoutOverlay();
         return;
     }
     if (unit.chosenShelter && unit.routPathHexes) {
         UIState.setRoutShelters([unit.chosenShelter]);
+        UIState.setShelterChoice([]);
         UIState.setRoutPathHexes([...unit.routPathHexes].map(k => {
             const [c, r] = k.split(',').map(Number); return { col: c, row: r };
         }));
         UIState.setRoutLegalHexes([]);
     } else if (unit.shelterHexes?.length) {
         UIState.setRoutShelters(unit.shelterHexes);
+        UIState.setShelterChoice(unit.shelterHexes);
         UIState.setRoutPathHexes([]);
         UIState.setRoutLegalHexes([]);
     } else {
         UIState.setRoutShelters([]);
+        UIState.setShelterChoice([]);
         UIState.setRoutPathHexes([]);
-        const keuUnits = unit.keuIDsList.map(id => State.units[id]);
+        const keuUnits = _keuUnitsOf(unit.keuIDsList);
         const legal = Rules.legalRoutNeighbors(unit, keuUnits)
             .filter(h => Rules.checkOverstack(h, [unit.id], State.units));   // убираем overstack-забитые hex-ы из подсветки
         UIState.setRoutLegalHexes(legal);
@@ -2924,17 +3060,55 @@ async function _eliminateMustRoutFailures() {
     }
 }
 
-// Финализация раута для одного юнита (safe): очистка полей + overlay + кнопки.
+// Финализация раута выбранного юнита (safe): очистка полей + overlay + кнопки.
 function _finalizeRout(unit) {
+    _resetRoutFields(unit);
+    _finalizeRoutState();
+}
+
+// Отмена выбора раутящегося юнита (ESC).
+function _deselectRouter() {
+    const router = State.units[State.routingUnit];
+    State.setUnit(router.id, 'inRouting', false);   // снять красную рамку
+    if (router.mf === 6) {
+        // Шага не было — выбор отменяется полностью, при повторном выборе всё считается заново.
+        _clearCorridor(router);
+        State.setUnit(router.id, 'routComputed', false);
+        const escort = Object.values(State.units).find(u => u.escortingRouter === router.id);
+        if (escort !== undefined) State.setUnit(escort.id, 'escortingRouter', null);
+        gameLog(`ESC — #${router.id} deselected`);
+    } else {
+        gameLog(`ESC — #${router.id} deselected, may continue until another unit moves`);
+    }
+    _finalizeRoutState();   // убрать подсветку и кнопки, вернуть планку и линии
+}
+
+// Заканчивает начатые рауты (кроме currentId) по тем же правилам, что и End Rout.
+async function _endSuspendedRouts(currentId) {
+    const suspended = Object.values(State.units)
+        .filter(u => u.id !== currentId && u.routComputed === true && u.mf < 6);
+    for (const u of suspended) {
+        if (_adjacentUnbrokenEnemy(u) !== null) {
+            gameLog(`Rout: #${u.id} ends adjacent to enemy — eliminated`);
+            await _killUnit(u.id, { cause: 'rout', hex: u.hex });
+        } else {
+            _resetRoutFields(u);
+            gameLog(`Rout: #${u.id} rout ended`);
+        }
+    }
+}
+
+// Очистка rout-полей одного юнита.
+function _resetRoutFields(unit) {
     State.setUnit(unit.id, 'inRouting', false);
     State.setUnit(unit.id, 'mustRout', false);
+    State.setUnit(unit.id, 'canRoutVoluntarily', false);   // раут в этой фазе уже был — повторно не выбрать
     State.setUnit(unit.id, 'hexToHexesCostsMap', null);
     _clearCorridor(unit);
     State.setUnit(unit.id, 'routComputed', false);
     // Сбросить escort у любого leader'а, который сопровождал этого router'а.
     const escort = Object.values(State.units).find(u => u.escortingRouter === unit.id);
-    if (escort) State.setUnit(escort.id, 'escortingRouter', null);
-    _finalizeRoutState();
+    if (escort !== undefined) State.setUnit(escort.id, 'escortingRouter', null);
 }
 
 // Общая очистка глобального rout-state + overlay + кнопки.
@@ -2954,24 +3128,37 @@ function _refreshRoutChoose() {
     UIState.hideRallyPlank('routChooseAttacker');
     UIState.hideRallyPlank('routChooseDefender');
     UIState.setRallyBottomPlankLines([]);
+    UIState.removeButton('SkipVoluntaryRout');   // покажем ниже, если у стороны остались только добровольные
 
     // Пока какой-то юнит выполняет раут (кнопка EndRout активна), выбирать другие нельзя — планку не показываем.
     const activeRouterExists = State.routingUnit !== null && State.units[State.routingUnit] !== undefined;
     if (activeRouterExists) return;
 
-    // Берём сторону, у которой остались юниты с mustRout: Attacker первым, потом Defender.
+    // Берём сторону, у которой остались юниты с mustRout или canRoutVoluntarily: Attacker первым, потом Defender.
     const mustRoutUnits = Object.values(State.units).filter(u => u.mustRout === true);
+    const canRoutUnits  = Object.values(State.units).filter(u => u.canRoutVoluntarily === true);
+    const routCandidates = mustRoutUnits.concat(canRoutUnits);
     let side = null;
-    if (mustRoutUnits.some(u => u.side === 'attacker')) side = 'attacker';
-    else if (mustRoutUnits.some(u => u.side === 'defender')) side = 'defender';
+    if (routCandidates.some(u => u.side === 'attacker')) side = 'attacker';
+    else if (routCandidates.some(u => u.side === 'defender')) side = 'defender';
     if (side === null) return;   // раутиться больше некому — планка остаётся скрытой
 
     UIState.showRallyPlank(side === 'attacker' ? 'routChooseAttacker' : 'routChooseDefender');
     // Линии идут к центрам юнитов (не гексов): та же формула, что в остальных планках Rally.
+    // must rout — красные (цвет по умолчанию), can rout — синие.
     const points = mustRoutUnits
         .filter(u => u.side === side)
         .map(u => ({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2 }));
+    canRoutUnits
+        .filter(u => u.side === side)
+        .forEach(u => points.push({ x: u.x + UNIT_IMAGE_SIZE / 2, y: u.y + UNIT_IMAGE_SIZE / 2, color: 'blue' }));
     UIState.setRallyBottomPlankLines(points);
+
+    // У стороны нет обязанных — только добровольные: игрок может отказаться от них и передать раут дальше.
+    const sideHasMustRout = mustRoutUnits.some(u => u.side === side);
+    if (!sideHasMustRout) {
+        UIState.addButton('SkipVoluntaryRout', { x: 20, y: 100, label: 'SkipVoluntaryRout', text: 'Skip Voluntary Rout' });
+    }
 }
 
 // Строка итога по одной подгруппе FG (или по всей FG в no-LoS сценарии).
@@ -3238,6 +3425,11 @@ async function _handleFire(ctx) {
         default: return;   // Fire не поддерживается в этой фазе
     }
 
+    // DM мог быть поставлен правилами напрямую (атака могла дать NMC) — синк, чтобы Renderer показал маркер.
+    Object.values(State.units)
+        .filter(u => u.desperationMorale && isSameHex(u.hex, targetHex))
+        .forEach(u => State.setUnit(u.id, 'desperationMorale', true));
+
     // Пост-обработка: firingStatus / prepFired маркеры по phase-логике.
     _set_firing_Status(phase, firegroupUnits, weaponsKeepingRoF, directingLeaderIds);
 
@@ -3387,14 +3579,22 @@ function _expend_mf(unitId, cost) {
 //   для каждого стрелка (по его гексу) и каждой цели инкрементим count и
 //   добавляем id стрелка в список firers, если его там ещё нет.
 function _recordFiredFrom(firegroupUnits, hexUnits) {
-    firegroupUnits.forEach(shooter => {
-        const label = hexLabel(shooter.hex.col, shooter.hex.row);
+    // 1. Выстрел засчитываем один раз на каждый гекс стрелков (а не на каждого стрелка).
+    const shooterHexLabels = [...new Set(firegroupUnits.map(s => hexLabel(s.hex.col, s.hex.row)))];
+    for (const label of shooterHexLabels) {
         if (!State.fired_from_on_target_in_hex[label]) State.fired_from_on_target_in_hex[label] = {};
         hexUnits.forEach(t => {
             const entry = State.fired_from_on_target_in_hex[label][t.id] || { count: 0, firers: [] };
             entry.count++;
-            if (!entry.firers.includes(shooter.id)) entry.firers.push(shooter.id);
             State.fired_from_on_target_in_hex[label][t.id] = entry;
+        });
+    }
+    // 2. Кто именно стрелял — для правила 3.2.2 (стрелки одного гекса — одной группой).
+    firegroupUnits.forEach(shooter => {
+        const label = hexLabel(shooter.hex.col, shooter.hex.row);
+        hexUnits.forEach(t => {
+            const entry = State.fired_from_on_target_in_hex[label][t.id];
+            if (!entry.firers.includes(shooter.id)) entry.firers.push(shooter.id);
         });
     });
 }
@@ -3469,6 +3669,11 @@ function _replace_unit(oldId, newTemplateId, newId) {
         pinned:                 old.pinned,
         exhausted:              old.exhausted,
         mf:                     old.mf,
+        // Состояние движения: HS находится там же и потратил столько же.
+        mf_spent_in_current_hex: old.mf_spent_in_current_hex,
+        hasStartedMoving:       old.hasStartedMoving,
+        movementCompleted:      old.movementCompleted,
+        assaultMovement:        old.assaultMovement,
         // RtPh state — HS продолжает раут без потери контекста.
         mustRout:               old.mustRout,
         inRouting:              old.inRouting,
@@ -3825,7 +4030,7 @@ function _refreshMGButtons() {
     }
 
     if (Rules.checkIfPlaceSmokeForMovementGroupIsValid(mg, State.units)) {
-        UIState.addButton('PlaceSmoke', { x: 10, y: 260, label: 'PlaceSmoke' });
+        UIState.addButton('PlaceSmoke', { x: 10, y: 260, label: 'PlaceSmoke', text: 'Place Smoke' });
     } else {
         UIState.removeButton('PlaceSmoke');
     }

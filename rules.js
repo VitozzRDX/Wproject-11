@@ -1262,12 +1262,11 @@ function calc_hex_to_every_hex_dist_map(startHex, keuUnits, maxCost = 6, reverse
 // Из карты цен от current выбирает shelter-хексы с минимальной MF-стоимостью
 // (nearest-by-MF). Ничьи возвращает все.
 // -----------------------------------------------------------------------------
-function pickNearestShelters(costsFromCurrent, routerId, units, unitHex = null, minDist = 0) {
+function pickNearestShelters(costsFromCurrent, routerId, units) {
     const candidates = [];
     costsFromCurrent.forEach((cost, key) => {
         if (cost === 0) return;   // текущий хекс — не destination, надо двигаться
         const [col, row] = key.split(',').map(Number);
-        if (unitHex && hexDistance(unitHex, { col, row }) <= minDist) return;   // фильтр по hex-дистанции (further-tier поиск)
         const t = terrainAt(col, row);
         const isShelter = t.some(x =>
             x === 'forest' || x === 'woodenBuilding' || x === 'stoneBuilding' || x === 'Woods-Road'
@@ -1283,6 +1282,35 @@ function pickNearestShelters(costsFromCurrent, routerId, units, unitHex = null, 
     return candidates
         .filter(c => c.cost === minCost)
         .map(({ col, row }) => ({ col, row }));
+}
+
+// Враг, из-за которого гекс можно проигнорировать: гекс не дальше от него, чем стартовый. undefined — такого нет.
+function findKeuNotFarther(hex, startHex, keuUnits) {
+    return keuUnits.find(k => hexDistance(hex, k.hex) <= hexDistance(startHex, k.hex));
+}
+
+// Выбор укрытий по 3.6. Укрытие можно проигнорировать, если оно не дальше от врага (KEU),
+// чем стартовый гекс. Если так со всеми ближайшими — добавляем ближайшие из тех, что игнорировать нельзя.
+// Возвращает { nearest, further }.
+function selectShelters(costs, routerId, units, startHex, keuUnits) {
+    // Можно ли проигнорировать этот гекс.
+    const canBeIgnored = hex => findKeuNotFarther(hex, startHex, keuUnits) !== undefined;
+
+    const nearest = pickNearestShelters(costs, routerId, units);
+
+    // Нет укрытий вовсе, или хотя бы одно ближайшее игнорировать нельзя — дальше не ищем.
+    if (nearest.length === 0) return { nearest, further: [] };
+    const allCanBeIgnored = nearest.every(canBeIgnored);
+    if (allCanBeIgnored === false) return { nearest, further: [] };
+
+    // Из всех достижимых гексов оставляем те, что игнорировать нельзя, и ищем среди них.
+    const otherCosts = new Map();
+    for (const [key, cost] of costs) {
+        const [col, row] = key.split(',').map(Number);
+        const ignored = canBeIgnored({ col, row });
+        if (ignored === false) otherCosts.set(key, cost);
+    }
+    return { nearest, further: pickNearestShelters(otherCosts, routerId, units) };
 }
 
 // Interdiction NMC для broken routing unit. Escort leader (если есть) добавляет
@@ -1386,10 +1414,22 @@ function interdictionAttack(unit, escortLeader = null) {
     const morale = unit.brokenMorale;
     console.log(`[Interdiction NMC] ${unit.id}: DR=${baseDr}, leaderDRM=${leaderDrm}, итог=${finalDr}, brokenMorale=${morale}`);
 
-    if (baseDr === 12) return 'eliminated';
-    if (finalDr > morale)   return _casualtyReduction(unit);   // 'reduced' | 'eliminated' | 'wounded'
-    if (finalDr === morale) return 'pinned';                    // interdiction-specific pin
-    return 'ok';
+    gameLog(`    NMC: DR ${baseDr} (leader ${leaderDrm}) = ${finalDr} vs broken morale ${morale}`);
+
+    let outcome = 'ok';
+    if (baseDr === 12) outcome = 'eliminated';
+    else if (finalDr > morale)   outcome = _casualtyReduction(unit);   // 'reduced' | 'eliminated' | 'wounded'
+    else if (finalDr === morale) outcome = 'pinned';                    // interdiction-specific pin
+
+    const outcomeText = {
+        ok: 'no effect',
+        pinned: 'pinned — rout stops',
+        reduced: 'casualty reduction: reduced to half squad',
+        wounded: 'leader wounded',
+        eliminated: 'eliminated',
+    };
+    gameLog(`    → ${outcomeText[outcome]}`);
+    return outcome;
 }
 
 // Легальный ли шаг для routing unit:
@@ -1427,19 +1467,19 @@ function buildKEUList(unit, units, orchardInSeason = false) {
     return keu;
 }
 
-// Должен ли сломанный юнит раутиться в RtPh (3.6):
-//   (a) adjacent/same hex к unbroken enemy unit;
-//   (b) в Open Ground unemplaced + в normal range + LoS Good Order enemy с FP≥1.
-function mustRout(unit, units, orchardInSeason = false) {
-    if (!unit.broken) return false;
-    if (unit.category === 'carried') return false;                  // weapon сам по себе не раутится
+// Причина обязательного раута сломанного юнита в RtPh (3.6): { kind, enemyId } или null, если раутиться не обязан.
+//   kind 'adjacent'       — (a) в том же или соседнем гексе с целым врагом enemyId;
+//   kind 'openGroundFire' — (b) в Open Ground unemplaced + в normal range + LoS Good Order enemy enemyId с FP≥1.
+function mustRoutCause(unit, units, orchardInSeason = false) {
+    if (!unit.broken) return null;
+    if (unit.category === 'carried') return null;                   // weapon сам по себе не раутится
 
     // (a) adjacent или same hex к unbroken enemy
     for (const other of Object.values(units)) {
         if (other.side === unit.side) continue;
         if (other.broken) continue;
         if (other.category === 'carried') continue;
-        if (hexDistance(unit.hex, other.hex) <= 1) return true;
+        if (hexDistance(unit.hex, other.hex) <= 1) return { kind: 'adjacent', enemyId: other.id };
     }
 
     // (b) в Open Ground + Good Order enemy в normal range + LoS
@@ -1457,10 +1497,10 @@ function mustRout(unit, units, orchardInSeason = false) {
             if (!checkLOS(other.hex, unit.hex, orchardInSeason)) continue;
             // HA: broken выше стрелка → не subject к Interdiction, значит и не mustRout по нему.
             if (calcHeightAdvantage([other.hex], unit.hex, [unit]) > 0) continue;
-            return true;
+            return { kind: 'openGroundFire', enemyId: other.id };
         }
     }
-    return false;
+    return null;
 }
 
 function _check_separate_attack(targets, firegroupUnits, firedFromRecord) {
@@ -1505,6 +1545,28 @@ function _check_shots_exceed_mf(targets, firegroupUnits, firedFromRecord) {
     return false;
 }
 
+// DM по атаке (правило DM): сломанный юнит без DM получает DM, если атака хотя бы теоретически
+// могла дать NMC: колонка FP со сдвигом за возможный cowering + лучший бросок 2 + все DRM.
+// Результат KIA / K/ / MC (включая 0MC = NMC) → true; PTC или промах → false.
+function _attackCouldInflictNMC(firegroupUnits, targetHex, totalDRM) {
+    const baseCol = getIFTColumn(calcTotalFirepower(firegroupUnits, targetHex));
+    let col = baseCol;
+
+    // Шаг 1: лидер огнём не руководит → сдвиг влево как при cowering (как в _applyCowering).
+    if (!_isLeaderDirected(firegroupUnits)) {
+        const shift  = firegroupUnits.some(u => u.quality === 'Inexperienced') ? 2 : 1;
+        const newIdx = IFT_COLUMNS.indexOf(baseCol) - shift;
+        if (newIdx < 0) return false;   // ниже минимальной колонки — эффекта быть не может
+        col = IFT_COLUMNS[newIdx];
+    }
+
+    // Шаги 2–3: бросок 2 + DRM → строка таблицы.
+    const arr = IFT[col];
+    const idx = Math.max(0, 2 + totalDRM);
+    if (idx >= arr.length) return false;   // промах
+    return arr[idx][1] !== 'PTC';
+}
+
 function fireAttack(firegroupUnits, targetHex, hexUnits, units, orchardInSeason = false) {
     // SFF/FPF валидируются вызывающим кодом (engine._handleFire) до adjacency-split.
 
@@ -1540,6 +1602,13 @@ function fireAttack(firegroupUnits, targetHex, hexUnits, units, orchardInSeason 
     const ffmo          = (ha > 0 || hindrance > 0) ? 0 : ffmoRaw;
     const leadershipDRM = calcLeadershipDRM(firegroupUnits);
     const totalDRM      = tem + hindrance + ffnam + ffmo + leadershipDRM;
+
+    // DM: сломанные цели без DM — если атака могла дать NMC, ставим DM до броска (независимо от исхода).
+    if (_attackCouldInflictNMC(firegroupUnits, targetHex, totalDRM)) {
+        hexUnits
+            .filter(u => u.category === 'infantry' && u.broken && !u.desperationMorale)
+            .forEach(u => _placeDM(u));
+    }
 
     console.log(`[fireAttack] TEM=${tem}, HINDRANCE=${hindrance}, FFNAM=${ffnam}, FFMO=${ffmo}, LEADER=${leadershipDRM}, totalDRM=${totalDRM}`);
 
@@ -1892,9 +1961,8 @@ export const Rules = {
             return false;
         }
 
-        // В DFPh юнит с FinalFire counter не может стрелять (правило Final Fire)
+        // В DFPh юнит или оружие с FinalFire counter не может стрелять (правило Final Fire)
         if (PhaseManager.getPhase() === 'defensiveFire' &&
-            unit.category === 'infantry' &&
             unit.firingStatus === 'FinalFire') {
             gameLog(`unit #${unit.id} ${unit.type} cannot be added to Fire Group — Final Fire counter in DFPh`);
             return false;
@@ -2130,7 +2198,7 @@ export const Rules = {
     checkDFPhFinalFireValid: _check_DFPh_FinalFire_valid,
     check_separate_attack:   _check_separate_attack,
     check_shots_exceed_mf:   _check_shots_exceed_mf,
-    mustRout,
+    mustRoutCause,
     SMOKE_LEVEL,
     smokeLevelInHex,
     buildKEUList,
@@ -2149,6 +2217,8 @@ export const Rules = {
     legalRoutNeighbors,
     calc_hex_to_every_hex_dist_map,
     pickNearestShelters,
+    selectShelters,
+    findKeuNotFarther,
     residualAttack,
     filter_hexes_with_Los,
     array_of_adjacent_Hexes_arrays,

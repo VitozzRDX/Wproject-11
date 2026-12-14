@@ -153,6 +153,16 @@ export const UIState = {
         this.subscribers.forEach(sub => sub('setRoutLegalHexes', null, { hexes }));
     },
 
+    // Выбор укрытия в RtPh: планка, пролёт линий и надписи «shelter». Пустой список — убрать всё.
+    setShelterChoice(hexes) {
+        this.subscribers.forEach(sub => sub('setShelterChoice', null, { hexes }));
+    },
+
+    // Показать нажатие кнопки, когда она сработала с клавиатуры.
+    pressButton(label) {
+        this.subscribers.forEach(sub => sub('pressButton', null, { label }));
+    },
+
     setRoutShelters(hexes) {
         this.subscribers.forEach(sub => sub('setRoutShelters', null, { hexes }));
     },

@@ -116,6 +116,12 @@ export function initRenderer() {
             }
         }
 
+        // Полоска "moved" и после Advance (та же, что в MPh)
+        if (key === 'advMoved') {
+            node.findOne('.movedRect').visible(value);
+            node.findOne('.movedText').visible(value);
+        }
+
         // CX-маркер при exhausted (после DT)
         if (key === 'exhausted') {
             node.findOne('.cxText').visible(value);

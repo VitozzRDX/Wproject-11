@@ -25,6 +25,8 @@ const PANEL_RIGHT_MARGIN = 51;
 // State.currentScenario уже установлен в loadScenario — здесь дубль не нужен.
 export function startSetup(scen) {
     initSetupSide(scen.setup.whoSetsUpFirst);
+    // Отладка: мгновенная расстановка обеих сторон (debugSetup.js).
+    UIState.addButton('DebugSetup', { x: 460, y: 10, label: 'DebugSetup', text: 'Debug Setup' });
 }
 
 // Инициализирует setup-подфазу для стороны. Вызывается из startSetup и handler'а EndSetupSide.

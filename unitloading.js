@@ -24,6 +24,8 @@ const Infantry         = { ...Unit, category: 'infantry',
                                     prepFired: false,        // отстрелялся в PFPh → блок мува в MPh + блок AFPh
                                     advFired: false,         // отстрелялся в AFPh → нельзя стрелять снова в AFPh
                                     mustRout: false,         // сломанный юнит, обязан раутиться в RtPh
+                                    canRoutVoluntarily: false,   // 3.6: сломан, под DM, не обязан — может раутиться добровольно в этой RtPh
+                                    advMoved: false,         // уже сделал Advance в этой APh → повторно нельзя
                                     inRouting: false,        // выбран как активный router (жёлтая рамка)
                                     keuIDsList: [],          // ids enemy с LoS до юнита при mustRout (persistent RtPh)
                                     shelterHexes: [],        // потенциальные укрытия для раута (RtPh cache)
@@ -186,6 +188,13 @@ async function createUnit(data, layer) {
   // Применяется единожды на входе — независимо от пути (setup, scenario-snapshot, HS-замена, respawn).
   if (State.currentScenario?.disableSmoke?.includes(data.templateId)) {
       data.smokeExponent = null;
+  }
+
+  // Scenario-override: отряды (squad/HS) указанных наций могут делать self rally в этом сценарии.
+  // Лидеры уже selfRally по шаблону. Применяется на любом пути создания юнита (setup, HS-замена, respawn).
+  const scen = State.currentScenario;
+  if (scen && scen.selfRallyNations && scen.selfRallyNations.includes(data.nation) && data.type === 'squad') {
+      data.selfRally = true;
   }
 
   // Все оверлеи рассчитываются от единой константы UNIT_IMAGE_SIZE — чтобы сохранять пропорции
